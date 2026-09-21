@@ -29,6 +29,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <map>
 
 #if defined(GGML_USE_HIP)
 #include "vendors/hip.h"
@@ -1569,6 +1570,20 @@ struct ggml_cuda_repack_route_cache {
     std::vector<void *> retired;
 };
 
+// Cache of quantized (q8_1) src1 buffers, valid within a single graph evaluation.
+// quantize_row_q8_1_cuda ignores src0's type, so several MUL_MAT nodes that share the
+// same src1 would otherwise re-quantize byte-identical data.
+struct ggml_cuda_q8_1_cache {
+    using key_t = std::array<int64_t, 10>;
+    std::map<key_t, char *>                                  ptrs;
+    std::vector<std::unique_ptr<ggml_cuda_pool_alloc<char>>> allocs;
+
+    void clear() {
+        ptrs.clear();
+        allocs.clear();
+    }
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1617,6 +1632,7 @@ struct ggml_backend_cuda_context {
     explicit ggml_backend_cuda_context(int device);
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
+    ggml_cuda_q8_1_cache                      q8_1_cache;   // cleared at the start of every graph evaluation
 
     uint64_t graph_gen = 0; // bumped per graph_compute
     const ggml_cgraph * cur_cgraph = nullptr; // graph being evaluated (for ops that look at their neighbours)
