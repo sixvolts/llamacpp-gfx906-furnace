@@ -439,6 +439,75 @@ static __global__ void mul_mat_vec_f(
     }
 }
 
+#if defined(GGML_USE_HIP)
+// mul_mat_vec_f<nv_bfloat16, float, 1, block_size> with one warp per row instead of one block per row: lane l
+// does the work of threads l, l + 32, ... of the block, each virtual warp is reduced as before, and the
+// cross-warp sum (block_size/32 values padded with zeros in a 32-lane butterfly) is replayed in registers.
+// Bit-identical to the block kernel; for short rows it avoids a block, a barrier and LDS per row.
+template <int block_size>
+static __global__ void mul_mat_vec_bf16_warp_rows(
+        const nv_bfloat16 * __restrict__ x, const float * __restrict__ y, const float * __restrict__ x_bias,
+        float * __restrict__ dst, const int ncols2, const int64_t stride_row, const int nrows) {
+    constexpr int warp_size = 32;
+    constexpr int nvw       = block_size / warp_size;
+    static_assert(nvw >= 1 && nvw <= 8, "block size");
+    const int row  = blockIdx.x*(blockDim.x/warp_size) + threadIdx.x/warp_size;
+    const int lane = threadIdx.x % warp_size;
+    if (row >= nrows) {
+        return;
+    }
+    const int    * x2 = (const int *) (x + row*stride_row);
+    const float2 * y2 = (const float2 *) y;
+
+    float w[8];
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        float sumf = 0.0f;
+        if (v < nvw) {
+            for (int col2 = v*warp_size + lane; col2 < ncols2; col2 += block_size) {
+                const int    tmpx  = x2[col2];
+                const float2 tmpy  = y2[col2];
+                const float  tmpx0 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx)[0]);
+                const float  tmpx1 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx)[1]);
+                ggml_cuda_mad(sumf, tmpx0, tmpy.x);
+                ggml_cuda_mad(sumf, tmpx1, tmpy.y);
+            }
+            sumf = warp_reduce_sum<warp_size>(sumf);
+        }
+        w[v] = sumf;
+    }
+    if (nvw > 1) {
+        // lanes 0..nvw-1 of the second warp_reduce_sum hold the warp sums, the other lanes 0; offsets 16 and 8
+        // pair lanes 0..7 with zero lanes
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            w[v] = w[v] + 0.0f;
+            w[v] = w[v] + 0.0f;
+        }
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float nxt[8];
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                nxt[v] = w[v] + w[v ^ off];
+            }
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                w[v] = nxt[v];
+            }
+        }
+    }
+    if (lane != 0) {
+        return;
+    }
+    float value = w[0];
+    if (x_bias) {
+        value += x_bias[row];
+    }
+    dst[row] = value;
+}
+#endif // defined(GGML_USE_HIP)
+
 template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false>
 static void mul_mat_vec_f_switch_fusion(
         const T * x, const float * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -507,6 +576,48 @@ void launch_mul_mat_vec_f_cuda(
     }
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
+
+#if defined(GGML_USE_HIP)
+    // short bf16 rows (the DSpark markov head): one warp per row, same sums
+    if constexpr (std::is_same_v<T, nv_bfloat16> && ncols_dst == 1 && !is_multi_token_id) {
+        static const bool warp_rows_off = getenv("GGML_CUDA_NO_MMVF_WARP_ROWS") != nullptr;
+        const bool plain = !ids && nchannels_dst == 1 && nsamples_dst == 1 && fusion.gate == nullptr && fusion.gate_bias == nullptr &&
+            fusion.x_scale == nullptr && fusion.gate_scale == nullptr && warp_size == 32;
+        if (!warp_rows_off && plain && block_size_best > warp_size && niter_best == 1 && nrows >= 4096 && nrows <= INT32_MAX) {
+            const int rows_per_block = 8;
+            const dim3 nb((nrows + rows_per_block - 1)/rows_per_block, 1, 1);
+            const dim3 bd(rows_per_block*warp_size, 1, 1);
+            const float * bias = (const float *) fusion.x_bias;
+            bool tmp_check = false;
+            switch (block_size_best) {
+#define MMVF_WR(B) case B: mul_mat_vec_bf16_warp_rows<B><<<nb, bd, 0, stream>>>(x, y, bias, dst, ncols/2, stride_row, nrows); if (getenv("TMP_MMVF_CHECK")) { tmp_check = true; break; } return;
+                MMVF_WR(64) MMVF_WR(96) MMVF_WR(128) MMVF_WR(160) MMVF_WR(192) MMVF_WR(224) MMVF_WR(256)
+#undef MMVF_WR
+                default: break;
+            }
+            if (tmp_check) {
+                // TMP: rerun the block kernel into a copy and compare bitwise
+                std::vector<float> a(nrows), b(nrows);
+                CUDA_CHECK(cudaMemcpyAsync(a.data(), dst, nrows*sizeof(float), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                const int nbs = warp_size*sizeof(float) + (bias ? warp_size*sizeof(float) : 0);
+                switch (block_size_best) {
+#define MMVF_RB(B) case B: mul_mat_vec_f_switch_fusion<T, type_acc, ncols_dst, B, is_multi_token_id>(x, y, ids, fusion, dst, ncols/2, nchannels_y_fd, stride_row, stride_col_y/2, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, dim3(block_size_best,1,1), dim3(nrows, nchannels_dst, nsamples_or_ntokens), nbs, ids_stride, stream); break;
+                    MMVF_RB(64) MMVF_RB(96) MMVF_RB(128) MMVF_RB(160) MMVF_RB(192) MMVF_RB(224) MMVF_RB(256)
+#undef MMVF_RB
+                    default: break;
+                }
+                CUDA_CHECK(cudaMemcpyAsync(b.data(), dst, nrows*sizeof(float), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                int64_t bad = 0;
+                for (int64_t r = 0; r < nrows; ++r) { bad += memcmp(&a[r], &b[r], 4) != 0; }
+                static int64_t calls = 0, total_bad = 0; calls++; total_bad += bad;
+                if (calls % 50 == 1 || bad) fprintf(stderr, "TMP_MMVF_CHECK rows=%lld K=%lld B=%d bias=%d bad=%lld (calls %lld, total bad %lld)\n", (long long) nrows, (long long) ncols, (int) block_size_best, bias != nullptr, (long long) bad, (long long) calls, (long long) total_bad);
+                return;
+            }
+        }
+    }
+#endif // defined(GGML_USE_HIP)
 
     const int nbytes_shared = warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0);
     const dim3 block_nums(nrows, nchannels_dst, nsamples_or_ntokens);
