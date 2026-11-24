@@ -4456,6 +4456,43 @@ struct test_l2_clip : public test_case {
     }
 };
 
+// SITU activation of build_moe_ffn on views of a gate_up tensor
+struct test_situ : public test_case {
+    const std::array<int64_t, 3> ne; // ff, experts, tokens
+    const float beta;
+    const float lbeta;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SITU";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(ne, beta, lbeta);
+    }
+
+    test_situ(std::array<int64_t, 3> ne = {1152, 8, 3}, float beta = 4.0f, float lbeta = 25.0f)
+        : ne(ne), beta(beta), lbeta(lbeta) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * gu = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*ne[0], ne[1], ne[2]);
+        ggml_set_name(gu, "gate_up");
+        gu = ggml_scale(ctx, gu, 3.0f);
+
+        ggml_tensor * g = ggml_view_3d(ctx, gu, ne[0], ne[1], ne[2], gu->nb[1], gu->nb[2], 0);
+        ggml_tensor * u = ggml_view_3d(ctx, gu, ne[0], ne[1], ne[2], gu->nb[1], gu->nb[2], ne[0]*ggml_element_size(gu));
+
+        ggml_tensor * act = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, g, 1.0f/beta)), beta);
+        act = ggml_mul(ctx, act, ggml_sigmoid(ctx, g));
+        u = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, u, 1.0f/lbeta)), lbeta);
+        ggml_tensor * out = ggml_mul(ctx, act, u);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_rms_norm_mul_add : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
@@ -12702,6 +12739,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
         test_cases.emplace_back(new test_l2_clip({ 128, 8, n_tok, 1 }, false, false, 0.5f)); // every row clipped
+    }
+    for (int64_t n_tok : {1, 5, 64}) {
+        test_cases.emplace_back(new test_situ({ 1152, 8, n_tok }));
+        test_cases.emplace_back(new test_situ({ 100, 3, n_tok }, 2.0f, 7.0f));
     }
     for (uint32_t n : {1, 511, 1025, 8192, 33*512}) {
         for (bool multi_add : {false, true}) {

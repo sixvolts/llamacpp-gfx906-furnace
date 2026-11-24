@@ -41,6 +41,7 @@
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/l2clip.cuh"
+#include "ggml-cuda/situ.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
 #include "ggml-cuda/out-prod.cuh"
@@ -5884,6 +5885,70 @@ static int ggml_cuda_match_l2_clip(const ggml_cgraph * cgraph, int i, ggml_cuda_
     return n;
 }
 
+
+// SCALE -> TANH -> SCALE, SIGMOID, MUL, SCALE -> TANH -> SCALE, MUL: the SITU activation of build_moe_ffn
+// the next `count` nodes from i that compute something (views and reshapes in between are skipped);
+// returns the index of the last one, or -1
+static int ggml_cuda_collect_compute_nodes(const ggml_cgraph * cgraph, int i, int count, const ggml_tensor ** out) {
+    int found = 0;
+    for (int k = i; k < cgraph->n_nodes && found < count; ++k) {
+        const ggml_tensor * t = cgraph->nodes[k];
+        if (ggml_is_empty(t) || t->op == GGML_OP_NONE || t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE ||
+            t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
+            continue;
+        }
+        out[found++] = t;
+        if (found == count) {
+            return k;
+        }
+    }
+    return -1;
+}
+
+// returns the index of the last fused node, or -1
+static int ggml_cuda_match_situ(const ggml_cgraph * cgraph, int i, ggml_cuda_situ_args & a) {
+    const ggml_tensor * n[9];
+    const int last = ggml_cuda_collect_compute_nodes(cgraph, i, 9, n);
+    if (last < 0) {
+        return -1;
+    }
+    auto is_unary = [](const ggml_tensor * t, ggml_unary_op op) {
+        return t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == op;
+    };
+    const ggml_tensor * g = n[0]->src[0];
+    const ggml_tensor * u = n[5]->src[0];
+    if (n[0]->op != GGML_OP_SCALE || !is_unary(n[1], GGML_UNARY_OP_TANH) || n[1]->src[0] != n[0] ||
+        n[2]->op != GGML_OP_SCALE || n[2]->src[0] != n[1] ||
+        !is_unary(n[3], GGML_UNARY_OP_SIGMOID) || n[3]->src[0] != g ||
+        n[4]->op != GGML_OP_MUL || n[4]->src[0] != n[2] || n[4]->src[1] != n[3] ||
+        n[5]->op != GGML_OP_SCALE || !is_unary(n[6], GGML_UNARY_OP_TANH) || n[6]->src[0] != n[5] ||
+        n[7]->op != GGML_OP_SCALE || n[7]->src[0] != n[6] ||
+        n[8]->op != GGML_OP_MUL || n[8]->src[0] != n[4] || n[8]->src[1] != n[7]) {
+        return -1;
+    }
+    for (int j = 0; j < 9; ++j) {
+        if (n[j]->type != GGML_TYPE_F32 || !ggml_are_same_shape(n[j], g)) {
+            return -1;
+        }
+        if (j < 8 && (ggml_cuda_tensor_use_count(cgraph, n[j]) != 1 || (n[j]->flags & GGML_TENSOR_FLAG_OUTPUT))) {
+            return -1;
+        }
+    }
+    if (g->type != GGML_TYPE_F32 || u->type != GGML_TYPE_F32 || !ggml_are_same_shape(g, u) ||
+        g->nb[0] != sizeof(float) || u->nb[0] != sizeof(float) || !ggml_is_contiguous(n[8])) {
+        return -1;
+    }
+    a.gate = g;
+    a.up   = u;
+    a.dst  = (ggml_tensor *) n[8];
+    const int sc[4] = { 0, 2, 5, 7 };
+    for (int j = 0; j < 4; ++j) {
+        a.s[2*j + 0] = ggml_get_op_params_f32(n[sc[j]], 0);
+        a.s[2*j + 1] = ggml_get_op_params_f32(n[sc[j]], 1);
+    }
+    return last;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     ggml_tensor * node = cgraph->nodes[i];
@@ -6084,6 +6149,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ggml_cuda_op_l2_clip(*cuda_ctx, args);
                 return n - 1;
             }
+        }
+    }
+
+    static const bool situ_off = getenv("GGML_CUDA_NO_SITU_FUSION") != nullptr;
+    if (!situ_off && node->op == GGML_OP_SCALE) {
+        ggml_cuda_situ_args args;
+        int last = ggml_cuda_match_situ(cgraph, i, args);
+        if (last > 0 && ggml_cuda_check_fusion_memory_ranges(cgraph, i, last - i + 1, &last, 1)) {
+            ggml_cuda_op_situ(*cuda_ctx, args);
+            return last - i;
         }
     }
 
