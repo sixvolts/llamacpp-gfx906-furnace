@@ -45,6 +45,7 @@
 #include "ggml-cuda/loopctl.cuh"
 #include "ggml-cuda/mixprep.cuh"
 #include "ggml-cuda/relbias.cuh"
+#include "ggml-cuda/convstore.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
 #include "ggml-cuda/out-prod.cuh"
@@ -6274,6 +6275,62 @@ static int ggml_cuda_match_ctl_prep(const ggml_cgraph * cgraph, int i, ggml_cuda
     return last;
 }
 
+// CONCAT(a, b) along dim 0 followed by the CPY of its columns [col0, col0 + n_cols) to the recurrent state
+// (build_conv_state_store); returns the index of the CPY or -1
+static int ggml_cuda_match_conv_store(const ggml_cgraph * cgraph, int i, ggml_cuda_conv_store_args & p) {
+    const ggml_tensor * n[2];
+    const int last = ggml_cuda_collect_compute_nodes(cgraph, i, 2, n);
+    if (last < 0) {
+        return -1;
+    }
+    const ggml_tensor * cat = n[0];
+    const ggml_tensor * cpy = n[1];
+    if (cat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(cat, 0) != 0 || cpy->op != GGML_OP_CPY) {
+        return -1;
+    }
+    const ggml_tensor * a    = cat->src[0];
+    const ggml_tensor * b    = cat->src[1];
+    const ggml_tensor * last_cols = cpy->src[0];
+    const ggml_tensor * st   = cpy;  // the CPY node is a view of its destination
+    if (cat->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || st->type != GGML_TYPE_F32 ||
+        last_cols->type != GGML_TYPE_F32 || !ggml_is_contiguous(cat) || cat->ne[3] != 1 || a->ne[3] != 1 || b->ne[3] != 1 ||
+        a->ne[1] != cat->ne[1] || b->ne[1] != cat->ne[1] || a->ne[2] != cat->ne[2] || b->ne[2] != cat->ne[2] ||
+        a->ne[0] + b->ne[0] != cat->ne[0] || st->ne[3] != 1) {
+        return -1;
+    }
+    // the copied view: columns [col0, col0 + n_cols) of every (channel, seq) row of cat
+    if (last_cols->view_src != cat || last_cols->ne[1] != cat->ne[1] || last_cols->ne[2] != cat->ne[2] || last_cols->ne[3] != 1 ||
+        last_cols->nb[0] != cat->nb[0] || last_cols->nb[1] != cat->nb[1] || last_cols->nb[2] != cat->nb[2] ||
+        last_cols->view_offs % sizeof(float) != 0) {
+        return -1;
+    }
+    const int64_t col0   = last_cols->view_offs / sizeof(float);
+    const int64_t n_cols = last_cols->ne[0];
+    if (col0 + n_cols > cat->ne[0] || ggml_nelements(st) != ggml_nelements(last_cols) || ggml_nelements(st) > UINT32_MAX) {
+        return -1;
+    }
+    auto overlap = [](const ggml_tensor * x, const ggml_tensor * y) {
+        const char * x0 = (const char *) x->data; const char * x1 = x0 + ggml_nbytes(x);
+        const char * y0 = (const char *) y->data; const char * y1 = y0 + ggml_nbytes(y);
+        return x0 < y1 && y0 < x1;
+    };
+    for (const ggml_tensor * in : { a, b }) {
+        if (overlap(cat, in) || overlap(st, in)) {
+            return -1;
+        }
+    }
+    if (overlap(cat, st)) {
+        return -1;
+    }
+    p.a      = a;
+    p.b      = b;
+    p.cat    = (ggml_tensor *) cat;
+    p.state  = (ggml_tensor *) st;
+    p.col0   = col0;
+    p.n_cols = n_cols;
+    return last;
+}
+
 // inkling2 relative-position bias: SUB(table, sink) -> CONT(PERMUTE 1,0,2,3) -> GET_ROWS(., pos) ->
 // CONT(PERMUTE 2,0,1,3 of [n_head, n_kv, n_tq, n_stream]) -> [CPY(mask) to f32] -> ADD(., mask) -> [CPY to f16];
 // returns the index of the last fused node, or -1
@@ -6608,6 +6665,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const int last = ggml_cuda_match_rel_bias(cgraph, i, args);
         if (last > 0) {
             ggml_cuda_op_rel_bias(*cuda_ctx, args);
+            return last - i;
+        }
+    }
+
+    static const bool conv_store_off = getenv("GGML_CUDA_NO_CONV_STORE_FUSION") != nullptr;
+    if (!conv_store_off && node->op == GGML_OP_CONCAT) {
+        ggml_cuda_conv_store_args args;
+        const int last = ggml_cuda_match_conv_store(cgraph, i, args);
+        if (last > 0) {
+            ggml_cuda_op_conv_store(*cuda_ctx, args);
             return last - i;
         }
     }

@@ -4606,6 +4606,50 @@ struct test_mix_prep : public test_case {
     }
 };
 
+// short convolution input: CONCAT(past, x^T) along dim 0, and the CPY of its last columns to the recurrent state
+struct test_conv_store : public test_case {
+    const int64_t n_ch;
+    const int64_t d_conv;
+    const int64_t n_tokens;
+    const int64_t n_seqs;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CONV_STORE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_ch, d_conv, n_tokens, n_seqs);
+    }
+
+    test_conv_store(int64_t n_ch = 1024, int64_t d_conv = 4, int64_t n_tokens = 1, int64_t n_seqs = 1)
+        : n_ch(n_ch), d_conv(d_conv), n_tokens(n_tokens), n_seqs(n_seqs) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_past = d_conv - 1;
+        // the state of 2*n_ch channels per sequence, this convolution at channel offset n_ch
+        ggml_tensor * state   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_past*2*n_ch, n_seqs + 1);
+        ggml_tensor * history = ggml_scale(ctx, ggml_reshape_3d(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_past*2*n_ch, n_seqs), n_past, 2*n_ch, n_seqs), 1.0f);
+        ggml_tensor * cur     = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_ch, n_tokens*n_seqs), 1.0f);
+        ggml_tensor * w       = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, n_ch);
+
+        ggml_tensor * past = ggml_view_3d(ctx, history, n_past, n_ch, n_seqs, history->nb[1], history->nb[2], n_ch*history->nb[1]);
+        ggml_tensor * x    = ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, n_ch, n_tokens, n_seqs));
+        x = ggml_concat(ctx, past, x, 0);
+
+        ggml_tensor * last = ggml_view_3d(ctx, x, n_past, n_ch, n_seqs, x->nb[1], x->nb[2], ggml_row_size(x->type, n_tokens));
+        ggml_tensor * cell = ggml_view_2d(ctx, state, n_past*n_ch, n_seqs, state->nb[1], state->nb[1] + n_past*n_ch*sizeof(float));
+        ggml_tensor * st   = ggml_cpy(ctx, last, cell);
+
+        ggml_tensor * out = ggml_ssm_conv(ctx, x, w);
+        out = ggml_add(ctx, ggml_sum(ctx, ggml_scale(ctx, st, 1.0f)), ggml_sum(ctx, out)); // the CPY right after the CONCAT
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // inkling2 loop controller gate: CONCAT(RMS_NORM([CONT] cur), RMS_NORM(CONT(view of messages))) along dim 0
 struct test_ctl_prep : public test_case {
     const int64_t n_embd;
@@ -12982,6 +13026,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mix_prep(2304, nb, n_tok));
         }
         test_cases.emplace_back(new test_mix_prep(200, 2, n_tok)); // scalar norm path
+    }
+    for (int64_t n_tok : {1, 2, 9}) {
+        for (int64_t n_seqs : {1, 3}) {
+            test_cases.emplace_back(new test_conv_store(1024, 4, n_tok, n_seqs));
+            test_cases.emplace_back(new test_conv_store(2304, 4, n_tok, n_seqs));
+        }
     }
     for (int64_t n_tok : {1, 3, 40}) {
         for (int form : {0, 1, 2}) {
