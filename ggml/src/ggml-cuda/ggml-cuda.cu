@@ -6743,6 +6743,25 @@ static int ggml_cuda_match_rel_bias(const ggml_cgraph * cgraph, int i, ggml_cuda
     a.pos   = pos;
     a.mask  = mask;
     a.dst   = (ggml_tensor *) out;
+    // the zero sinks of the attention that follows (a FILL of a fresh f32 tensor)
+    {
+        const ggml_tensor * m[1];
+        const int idx = ggml_cuda_collect_compute_nodes(cgraph, last + 1, 1, m);
+        const ggml_tensor * fl = idx > 0 ? m[0] : nullptr;
+        if (fl && fl->op == GGML_OP_FILL && fl->type == GGML_TYPE_F32 && ggml_is_contiguous(fl) && !fl->view_src &&
+                ggml_nelements(fl) <= ggml_nelements(out)) {
+            bool clash = false;
+            for (const ggml_tensor * in : { tbl, sink, pos, mask, (const ggml_tensor *) out }) {
+                clash = clash || overlap(fl, in);
+            }
+            if (!clash) {
+                a.fill     = (float *) fl->data;
+                a.n_fill   = ggml_nelements(fl);
+                a.fill_val = ggml_get_op_params_f32(fl, 0);
+                last = idx;
+            }
+        }
+    }
     return last;
 }
 

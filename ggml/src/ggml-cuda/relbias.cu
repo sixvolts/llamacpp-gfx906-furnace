@@ -11,9 +11,13 @@ static __global__ void rel_bias_f32(
         const int64_t t_nb0, const int64_t t_nb1, const int64_t t_nb2,
         const int64_t s_nb1, const int64_t s_nb2,
         const int64_t p_nb0, const int64_t p_nb1,
-        const int m_ne1, const int m_ne3, const int64_t m_nb0, const int64_t m_nb1, const int64_t m_nb3) {
+        const int m_ne1, const int m_ne3, const int64_t m_nb0, const int64_t m_nb1, const int64_t m_nb3,
+        float * __restrict__ fill, const int64_t n_fill, const float fill_val) {
 #pragma clang fp contract(off)
     const int64_t i = (int64_t) blockDim.x*blockIdx.x + threadIdx.x;
+    if (i < n_fill) {
+        fill[i] = fill_val;
+    }
     if (i >= k) {
         return;
     }
@@ -39,7 +43,7 @@ template <typename T_mask, typename T_dst>
 static void rel_bias_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_rel_bias_args & a) {
     const ggml_tensor * dst = a.dst;
     const int64_t k = ggml_nelements(dst);
-    GGML_ASSERT(k <= UINT32_MAX);
+    GGML_ASSERT(k <= UINT32_MAX && a.n_fill <= k);
     const int block = 256;
     rel_bias_f32<T_mask, T_dst><<<(k + block - 1)/block, block, 0, ctx.stream()>>>(
         (const char *) a.table->data, (const char *) a.sink->data, (const char *) a.pos->data, (const char *) a.mask->data,
@@ -48,7 +52,8 @@ static void rel_bias_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_rel
         a.table->nb[0], a.table->nb[1], a.table->nb[2],
         a.sink->nb[1], a.sink->nb[2],
         a.pos->nb[0], a.pos->nb[1],
-        (int) a.mask->ne[1], (int) a.mask->ne[3], a.mask->nb[0], a.mask->nb[1], a.mask->nb[3]);
+        (int) a.mask->ne[1], (int) a.mask->ne[3], a.mask->nb[0], a.mask->nb[1], a.mask->nb[3],
+        a.fill, a.n_fill, a.fill_val);
     CUDA_CHECK(cudaGetLastError());
 }
 
