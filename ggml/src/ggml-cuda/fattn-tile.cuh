@@ -813,13 +813,13 @@ static __global__ void flash_attn_tile(
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t nb31, const int64_t nb32, const int64_t nb33) {
-    // For long K/V, dispatch with the heads fastest: the blocks running together then read the same K/V rows,
+    // For K/V of 1024+ rows, dispatch with the heads fastest: the blocks running together then read the same K/V rows,
     // which a KV cache interleaves by head (page and cache locality; 7x on RDNA2 at 16k). Short K/V keep the
     // native order. Only the order changes, each block computes exactly as before.
     int bidx_x = blockIdx.x;
     int bidx_y = blockIdx.y;
     int bidx_z = blockIdx.z;
-    if (ne11 >= 2048) {
+    if (ne11 >= 1024) {
         const uint32_t bid_lin = blockIdx.x + gridDim.x*(blockIdx.y + gridDim.y*blockIdx.z);
         bidx_z = bid_lin % gridDim.z;
         bidx_x = (bid_lin / gridDim.z) % gridDim.x;
