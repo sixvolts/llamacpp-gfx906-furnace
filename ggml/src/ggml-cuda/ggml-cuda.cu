@@ -7002,8 +7002,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
-    // a REPEAT that does not change the shape (the inkling2 mix() queries at one token) is a copy: the
-    // MUL_MAT that reads it reads its source instead
+    // a REPEAT that does not change the shape (the inkling2 mix() queries at one token, the expert scales) is a
+    // copy: the MUL_MAT or GET_ROWS that reads it reads its source instead
     static const bool repeat_mm_off = getenv("GGML_CUDA_NO_REPEAT_MM_FUSION") != nullptr;
     if (!repeat_mm_off && node->op == GGML_OP_REPEAT && ggml_are_same_shape(node, node->src[0]) &&
             node->type == node->src[0]->type && ggml_is_contiguous(node) && ggml_is_contiguous(node->src[0]) &&
@@ -7014,6 +7014,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             ggml_tensor mm = *n[0];
             mm.src[1] = node->src[0];
             if (ggml_cuda_compute_forward(*cuda_ctx, &mm)) {
+                return last - i;
+            }
+        }
+        // or a GET_ROWS from it (the per-expert scales of build_moe_ffn)
+        if (last > 0 && n[0]->op == GGML_OP_GET_ROWS && n[0]->src[0] == node && n[0]->src[1] != node) {
+            ggml_tensor gr = *n[0];
+            gr.src[0] = node->src[0];
+            if (ggml_cuda_compute_forward(*cuda_ctx, &gr)) {
                 return last - i;
             }
         }
