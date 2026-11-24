@@ -88,12 +88,13 @@ static __global__ void ssm_conv_f32(const float * src0_ptr, const float * src1_p
     }
 }
 
-template <bool apply_silu, size_t split_d_inner, size_t d_conv, int64_t split_n_t>
+template <bool apply_silu, size_t split_d_inner, size_t d_conv, int64_t split_n_t, bool resid = false>
 static __global__ void ssm_conv_long_token_f32(const float * __restrict__ src0, const float * __restrict__ src1,
                                                const float * __restrict__ bias,
                                                const int src0_nb0, const int src0_nb1, const int src0_nb2,
                                                const int src1_nb1, float * __restrict__ dst, const int dst_nb0,
-                                               const int dst_nb1, const int dst_nb2, const int64_t n_t) {
+                                               const int dst_nb1, const int dst_nb2, const int64_t n_t,
+                                               const ggml_cuda_ssm_conv_resid r = {}) {
     const int tid  = threadIdx.x;
     const int bidx = blockIdx.x;
     const int bidy = blockIdx.y;
@@ -150,7 +151,25 @@ static __global__ void ssm_conv_long_token_f32(const float * __restrict__ src0, 
             sumf += smem[tid * n_cols + i + j] * w[j];
         }
         sumf += b;
-        y_block[i * stride_y + tid] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+        float y = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+        if constexpr (resid) {
+            // the epilogue of ssm_conv_f32<..., true>, on the same values
+            const int64_t token = (int64_t) bidx*n_t + bidz*split_n_t + i;
+            const int     c     = bidy*split_d_inner + tid;
+            if (r.taps) {
+                const float * tp = r.taps + d_conv*(c/r.head_dim + r.n_heads*token);
+#pragma unroll
+                for (size_t lag = 0; lag < d_conv; lag++) {
+                    y = ssm_conv_add_tap(y, smem[tid * n_cols + i + d_conv - 1 - lag], tp[lag]);
+                }
+            }
+            const float s = r.res[token*r.res_stride + c] + y;
+            y = r.scale * s + r.bias;
+            if (r.res2) {
+                y = r.res2[token*r.res_stride + c] + y;
+            }
+        }
+        y_block[i * stride_y + tid] = y;
     }
 }
 
@@ -164,8 +183,13 @@ static void ssm_conv_f32_cuda(const float * src0, const float * src1, const floa
 
     auto launch_kernel = [&](auto NC) {
         constexpr int kNC = decltype(NC)::value;
-        if (resid) {
-            GGML_ASSERT(n_t <= 32);
+        if (resid && n_t > 32) {
+            const int64_t split_n_t = 32;
+            dim3          blocks(n_s, (nr + threads - 1) / threads, (n_t + split_n_t - 1) / split_n_t);
+            const size_t  smem_size = threads * (kNC - 1 + split_n_t) * sizeof(float);
+            ssm_conv_long_token_f32<apply_silu, threads, kNC, split_n_t, true><<<blocks, threads, smem_size, stream>>>(
+                src0, src1, bias, src0_nb0, src0_nb1, src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t, *resid);
+        } else if (resid) {
             const dim3 blocks(n_s, (nr + threads - 1) / threads, 1);
             ssm_conv_f32<apply_silu, threads, kNC, true><<<blocks, threads, 0, stream>>>(src0, src1, bias, src0_nb0, src0_nb1,
                 src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t, *resid);

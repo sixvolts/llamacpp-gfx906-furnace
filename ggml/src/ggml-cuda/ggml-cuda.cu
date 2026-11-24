@@ -6042,7 +6042,7 @@ static int ggml_cuda_match_ssm_conv_resid(const ggml_cgraph * cgraph, int i, con
         return -1;
     }
     const ggml_tensor * r = add->src[0];
-    if (conv->ne[1] > 32 || conv->src[0]->ne[1] % 128 != 0 ||
+    if (conv->src[0]->ne[1] % 128 != 0 ||
         r->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 || scl->type != GGML_TYPE_F32 ||
         !ggml_is_contiguous(conv) || !ggml_is_contiguous(r) || !ggml_is_contiguous(add) || !ggml_is_contiguous(scl) ||
         !ggml_are_same_shape(r, add) || ggml_nelements(conv) != ggml_nelements(add)) {
@@ -6530,7 +6530,7 @@ static int ggml_cuda_match_dyn_conv(const ggml_cgraph * cgraph, int i, ggml_cuda
     const int64_t n_t    = conv->ne[1];
     const int64_t n_s    = conv->ne[2];
     const int64_t T      = n_t*n_s;
-    if (conv->op != GGML_OP_SSM_CONV || n_t > 32 || n_ch % 128 != 0 || d_conv > 8 ||
+    if (conv->op != GGML_OP_SSM_CONV || n_ch % 128 != 0 || d_conv > 8 ||
         x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->nb[1] != x->ne[0]*sizeof(float)) {
         return -1;
     }
