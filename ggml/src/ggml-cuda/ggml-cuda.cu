@@ -40,6 +40,7 @@
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/norm.cuh"
+#include "ggml-cuda/l2clip.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
 #include "ggml-cuda/out-prod.cuh"
@@ -5781,6 +5782,108 @@ static int ggml_cuda_try_hc_post_norm(ggml_backend_cuda_context * cuda_ctx, ggml
     return 0;
 }
 
+
+// [MUL(x, scale)] -> SQR -> SUM_ROWS -> SQRT -> SCALE -> FILL -> DIV -> CLAMP -> MUL(y, factor) [-> MUL(tau)]
+// (the inkling2 row clip). Returns the number of nodes, 0 if there is no match.
+static int ggml_cuda_match_l2_clip(const ggml_cgraph * cgraph, int i, ggml_cuda_l2_clip_args & a) {
+    const ggml_tensor * const * nodes = cgraph->nodes;
+    const int n_nodes = cgraph->n_nodes;
+    auto is_f32 = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32; };
+    auto single_use = [&](const ggml_tensor * t) {
+        return ggml_cuda_tensor_use_count(cgraph, t) == 1 && !(t->flags & GGML_TENSOR_FLAG_OUTPUT);
+    };
+
+    int k = i;
+    const ggml_tensor * scale_mul = nullptr;
+    if (nodes[k]->op == GGML_OP_MUL) {
+        scale_mul = nodes[k++];
+    }
+    if (k + 7 >= n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * sqr = nodes[k];
+    const ggml_tensor * sum = nodes[k + 1];
+    const ggml_tensor * sqt = nodes[k + 2];
+    const ggml_tensor * scl = nodes[k + 3];
+    const ggml_tensor * fil = nodes[k + 4];
+    const ggml_tensor * div = nodes[k + 5];
+    const ggml_tensor * clp = nodes[k + 6];
+    const ggml_tensor * out = nodes[k + 7];
+
+    if (sqr->op != GGML_OP_SQR ||
+        sum->op != GGML_OP_SUM_ROWS || sum->src[0] != sqr ||
+        sqt->op != GGML_OP_SQRT || sqt->src[0] != sum ||
+        scl->op != GGML_OP_SCALE || scl->src[0] != sqt ||
+        fil->op != GGML_OP_FILL || fil->src[0] != scl ||
+        div->op != GGML_OP_DIV || div->src[0] != fil || div->src[1] != scl ||
+        clp->op != GGML_OP_CLAMP || clp->src[0] != div ||
+        out->op != GGML_OP_MUL || out->src[1] != clp || out->src[0] != sqr->src[0]) {
+        return 0;
+    }
+    const ggml_tensor * y = sqr->src[0];
+    if (scale_mul && y != scale_mul) {
+        return 0;
+    }
+    const ggml_tensor * x = scale_mul ? scale_mul->src[0] : y;
+    const ggml_tensor * s = scale_mul ? scale_mul->src[1] : nullptr;
+
+    for (const ggml_tensor * t : { x, y, sqr, sum, sqt, scl, fil, div, clp, out }) {
+        if (!is_f32(t) || !ggml_is_contiguous(t)) {
+            return 0;
+        }
+    }
+    if (!ggml_are_same_shape(x, y) || !ggml_are_same_shape(x, out)) {
+        return 0;
+    }
+    // a scaled y is elided, so only SQR and the final MUL may read it
+    if (scale_mul && (ggml_cuda_tensor_use_count(cgraph, y) != 2 || (y->flags & GGML_TENSOR_FLAG_OUTPUT))) {
+        return 0;
+    }
+    for (const ggml_tensor * t : { sqr, sum, sqt, fil, div, clp }) {
+        if (!single_use(t)) {
+            return 0;
+        }
+    }
+    if (ggml_cuda_tensor_use_count(cgraph, scl) != 2 || (scl->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+    // the scale has the row shape and repeats over the remaining rows
+    if (s) {
+        if (!is_f32(s) || !ggml_is_contiguous(s) || s->ne[0] != x->ne[0] || ggml_nrows(x) % ggml_nrows(s) != 0 ||
+            s->ne[1] != x->ne[1] || s->ne[2] != 1 || s->ne[3] != 1) {
+            return 0;
+        }
+    }
+
+    a = {};
+    a.x         = x;
+    a.scale     = s;
+    a.n_scale   = ggml_get_op_params_f32(scl, 0);
+    a.n_bias    = ggml_get_op_params_f32(scl, 1);
+    a.threshold = ggml_get_op_params_f32(fil, 0);
+    a.cmin      = ggml_get_op_params_f32(clp, 0);
+    a.cmax      = ggml_get_op_params_f32(clp, 1);
+    a.dst       = (ggml_tensor *) out;
+    int n = k + 8 - i;
+
+    // a following MUL by a per-token factor [1, 1, n_tokens] (the full-attention log scale)
+    if (k + 8 < n_nodes && single_use(out)) {
+        const ggml_tensor * m = nodes[k + 8];
+        const ggml_tensor * tau = m->op == GGML_OP_MUL && m->src[0] == out ? m->src[1] : nullptr;
+        if (tau && is_f32(tau) && ggml_is_contiguous(tau) && is_f32(m) && ggml_is_contiguous(m) && ggml_are_same_shape(m, out) &&
+            tau->ne[0] == 1 && tau->ne[1] == 1 && tau->ne[2] == out->ne[2] && tau->ne[3] == 1) {
+            a.tau = tau;
+            a.dst = (ggml_tensor *) m;
+            n++;
+        }
+    }
+    // the SCALE is exact only as scale*x + bias with scale 1 (contraction cannot change it)
+    if (a.n_scale != 1.0f) {
+        return 0;
+    }
+    return n;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     ggml_tensor * node = cgraph->nodes[i];
@@ -5968,6 +6071,19 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             fprintf(stderr, "down_reduce: %s next %s (%s): matched=%d experts_eq=%d uses1=%d\n", node->name,
                 cgraph->nodes[i + 1]->name, ggml_op_name(cgraph->nodes[i + 1]->op), (int) matched,
                 (int) (matched && match.experts == node), (int) ggml_node_has_n_uses(cgraph, i, 1));
+        }
+    }
+
+    static const bool l2_clip_off = getenv("GGML_CUDA_NO_L2_CLIP_FUSION") != nullptr;
+    if (!l2_clip_off && (node->op == GGML_OP_MUL || node->op == GGML_OP_SQR)) {
+        ggml_cuda_l2_clip_args args;
+        const int n = ggml_cuda_match_l2_clip(cgraph, i, args);
+        if (n > 0) {
+            int out_idx = i + n - 1;
+            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, &out_idx, 1)) {
+                ggml_cuda_op_l2_clip(*cuda_ctx, args);
+                return n - 1;
+            }
         }
     }
 

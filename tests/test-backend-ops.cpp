@@ -4413,6 +4413,49 @@ struct test_rms_norm_back : public test_case {
 };
 
 // GGML_OP_RMS_NORM + GGML_OP_MUL + GGML_OP_ADD (+ GGML_OP_MUL)
+// row L2-norm clip of inkling2: [MUL(scale)] -> SQR -> SUM_ROWS -> SQRT -> SCALE -> FILL -> DIV -> CLAMP -> MUL [-> MUL(tau)]
+struct test_l2_clip : public test_case {
+    const std::array<int64_t, 4> ne;
+    const bool  with_scale;
+    const bool  with_tau;
+    const float threshold;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "L2_CLIP";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(ne, with_scale, with_tau, threshold);
+    }
+
+    test_l2_clip(std::array<int64_t, 4> ne = {128, 24, 3, 1}, bool with_scale = true, bool with_tau = false, float threshold = 22.6f)
+        : ne(ne), with_scale(with_scale), with_tau(with_tau), threshold(threshold) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(x, "x");
+        ggml_tensor * s   = with_scale ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[0], ne[1]) : nullptr;
+        ggml_tensor * tau = with_tau ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 1, ne[2]) : nullptr;
+
+        // the producer of x, so that x is not an input of the fused nodes
+        x = ggml_scale(ctx, x, 1.5f);
+
+        ggml_tensor * cur = s ? ggml_mul(ctx, x, s) : x;
+        ggml_tensor * norm = ggml_sqrt(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, cur)));
+        norm = ggml_scale_bias(ctx, norm, 1.0f, 1e-6f);
+        ggml_tensor * factor = ggml_div(ctx, ggml_fill(ctx, norm, threshold), norm);
+        cur = ggml_mul(ctx, cur, ggml_clamp(ctx, factor, 0.0f, 1.0f));
+        if (tau) {
+            cur = ggml_mul(ctx, cur, tau);
+        }
+        ggml_set_name(cur, "out");
+        return cur;
+    }
+};
+
 struct test_rms_norm_mul_add : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
@@ -12650,6 +12693,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_add_rms_norm(GGML_TYPE_F32, { n, 5, 4, 3 }, eps, false));
             test_cases.emplace_back(new test_add_rms_norm(GGML_TYPE_F32, { n, 5, 4, 3 }, eps, true));
         }
+    }
+    for (int64_t n_tok : {1, 4, 77}) {
+        for (bool sc : {false, true}) {
+            for (bool tau : {false, true}) {
+                test_cases.emplace_back(new test_l2_clip({ 128, 24, n_tok, 1 }, sc, tau, 22.6f));
+                test_cases.emplace_back(new test_l2_clip({ 16, 24, n_tok, 1 }, sc, tau, 8.0f));
+            }
+        }
+        test_cases.emplace_back(new test_l2_clip({ 128, 8, n_tok, 1 }, false, false, 0.5f)); // every row clipped
     }
     for (uint32_t n : {1, 511, 1025, 8192, 33*512}) {
         for (bool multi_add : {false, true}) {
