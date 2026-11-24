@@ -45,3 +45,21 @@ void ggml_cuda_op_conv_store(ggml_backend_cuda_context & ctx, const ggml_cuda_co
         st->nb[0], st->nb[1], st->nb[2]);
     CUDA_CHECK(cudaGetLastError());
 }
+
+static __global__ void rs_gather_f32(const ggml_cuda_rs_gather_args a) {
+    const int64_t col = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (col >= a.state_size) {
+        return;
+    }
+    for (int64_t r = 0; r < a.n_out; ++r) {
+        const int64_t src = a.ids[r];
+        a.dst[r*a.state_size + col] = src == a.fill_row ? a.fill_val : a.states[src*a.state_size + col];
+    }
+    a.states[a.fill_row*a.state_size + col] = a.fill_val;
+}
+
+void ggml_cuda_op_rs_gather(ggml_backend_cuda_context & ctx, const ggml_cuda_rs_gather_args & a) {
+    const int block = 256;
+    rs_gather_f32<<<(a.state_size + block - 1)/block, block, 0, ctx.stream()>>>(a);
+    CUDA_CHECK(cudaGetLastError());
+}

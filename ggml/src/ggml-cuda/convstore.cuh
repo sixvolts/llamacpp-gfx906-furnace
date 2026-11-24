@@ -13,3 +13,16 @@ struct ggml_cuda_conv_store_args {
 };
 
 void ggml_cuda_op_conv_store(ggml_backend_cuda_context & ctx, const ggml_cuda_conv_store_args & args);
+
+// build_rs: FILL of one state row in place, then GET_ROWS of the states (rows read from the filled row get the fill value)
+struct ggml_cuda_rs_gather_args {
+    float         * states = nullptr; // [state_size, n_rows_total], row stride state_size
+    int64_t         state_size = 0;
+    int64_t         fill_row   = 0;
+    float           fill_val   = 0.0f;
+    const int32_t * ids  = nullptr;   // [n_out]
+    int64_t         n_out = 0;
+    float         * dst  = nullptr;   // [state_size, n_out], contiguous
+};
+
+void ggml_cuda_op_rs_gather(ggml_backend_cuda_context & ctx, const ggml_cuda_rs_gather_args & args);

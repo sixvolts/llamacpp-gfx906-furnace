@@ -7037,6 +7037,39 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // build_rs: FILL(view of one state row) -> GET_ROWS(states, ids)
+    static const bool rs_gather_off = getenv("GGML_CUDA_NO_RS_GATHER_FUSION") != nullptr;
+    if (!rs_gather_off && node->op == GGML_OP_FILL && node->type == GGML_TYPE_F32 && node->view_src) {
+        const ggml_tensor * n[1];
+        const int last = ggml_cuda_collect_compute_nodes(cgraph, i + 1, 1, n);
+        const ggml_tensor * gr = last > 0 ? n[0] : nullptr;
+        const ggml_tensor * root = node->view_src;
+        if (gr && gr->op == GGML_OP_GET_ROWS && gr->type == GGML_TYPE_F32 && gr->src[0]->type == GGML_TYPE_F32 &&
+                (gr->src[0] == root || gr->src[0]->view_src == root) && gr->src[0]->data == root->data &&
+                ggml_is_contiguous(gr->src[0]) && gr->src[0]->ne[2] == 1 && gr->src[0]->ne[3] == 1 &&
+                gr->src[1]->type == GGML_TYPE_I32 && gr->src[1]->ne[1] == 1 && gr->src[1]->ne[2] == 1 && gr->src[1]->nb[0] == sizeof(int32_t) &&
+                ggml_is_contiguous(gr) && gr->ne[2] == 1 && gr->ne[3] == 1 && ggml_is_contiguous(node) &&
+                node->src[0]->data == node->data) {
+            const int64_t ss   = gr->src[0]->ne[0];
+            const size_t  offs = (const char *) node->data - (const char *) root->data;
+            const int64_t row  = (int64_t) (offs / (ss*sizeof(float)));
+            const char * d0 = (const char *) gr->data; const char * d1 = d0 + ggml_nbytes(gr);
+            const char * r0 = (const char *) root->data; const char * r1 = r0 + ggml_nbytes(root);
+            if (ggml_nelements(node) == ss && offs % (ss*sizeof(float)) == 0 && row < gr->src[0]->ne[1] && !(d0 < r1 && r0 < d1)) {
+                ggml_cuda_rs_gather_args ra;
+                ra.states     = (float *) root->data;
+                ra.state_size = ss;
+                ra.fill_row   = row;
+                ra.fill_val   = ggml_get_op_params_f32(node, 0);
+                ra.ids        = (const int32_t *) gr->src[1]->data;
+                ra.n_out      = gr->ne[1];
+                ra.dst        = (float *) gr->data;
+                ggml_cuda_op_rs_gather(*cuda_ctx, ra);
+                return last - i;
+            }
+        }
+    }
+
     static const bool rel_bias_off = getenv("GGML_CUDA_NO_REL_BIAS_FUSION") != nullptr;
     if (!rel_bias_off && node->op == GGML_OP_SUB) {
         ggml_cuda_rel_bias_args args;
