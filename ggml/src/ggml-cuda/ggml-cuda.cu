@@ -42,6 +42,7 @@
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/l2clip.cuh"
 #include "ggml-cuda/situ.cuh"
+#include "ggml-cuda/loopctl.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
 #include "ggml-cuda/out-prod.cuh"
@@ -5945,7 +5946,60 @@ static int ggml_cuda_match_situ(const ggml_cgraph * cgraph, int i, ggml_cuda_sit
     for (int j = 0; j < 4; ++j) {
         a.s[2*j + 0] = ggml_get_op_params_f32(n[sc[j]], 0);
         a.s[2*j + 1] = ggml_get_op_params_f32(n[sc[j]], 1);
+        if (a.s[2*j + 1] != 0.0f) {
+            return -1; // see situ_f32: exact only without a bias
+        }
     }
+    return last;
+}
+
+
+// inkling2_loop controller tail: TANH(f) -> MUL(., cur) -> SUB(cur, .), MUL_MAT(gain), TANH -> MUL(., msg) -> ADD
+// returns the index of the last fused node, or -1; *mm is the gain MUL_MAT, which runs on its own first
+static int ggml_cuda_match_loop_ctl(const ggml_cgraph * cgraph, int i, ggml_cuda_loop_ctl_args & a, ggml_tensor ** mm) {
+    const ggml_tensor * n[7];
+    const int last = ggml_cuda_collect_compute_nodes(cgraph, i, 7, n);
+    if (last < 0) {
+        return -1;
+    }
+    auto is_tanh = [](const ggml_tensor * t) { return t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == GGML_UNARY_OP_TANH; };
+    const ggml_tensor * cur = n[2]->src[0];
+    if (!is_tanh(n[0]) || n[1]->op != GGML_OP_MUL || n[1]->src[0] != n[0] || n[1]->src[1] != cur ||
+        n[2]->op != GGML_OP_SUB || n[2]->src[1] != n[1] ||
+        n[3]->op != GGML_OP_MUL_MAT || !is_tanh(n[4]) || n[4]->src[0] != n[3] ||
+        n[5]->op != GGML_OP_MUL || n[5]->src[0] != n[4] ||
+        n[6]->op != GGML_OP_ADD || n[6]->src[0] != n[2] || n[6]->src[1] != n[5]) {
+        return -1;
+    }
+    const ggml_tensor * f   = n[0]->src[0];
+    const ggml_tensor * msg = n[5]->src[1];
+    for (const ggml_tensor * t : { f, cur, msg, n[0], n[1], n[2], n[3], n[4], n[5], n[6] }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_are_same_shape(t, n[6])) {
+            return -1;
+        }
+    }
+    for (int j = 0; j < 6; ++j) {
+        if (ggml_cuda_tensor_use_count(cgraph, n[j]) != 1 || (n[j]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return -1;
+        }
+    }
+    // the result may only alias an input exactly (the gain product goes to a scratch buffer)
+    auto overlap = [](const ggml_tensor * x, const ggml_tensor * y) {
+        const char * x0 = (const char *) x->data; const char * x1 = x0 + ggml_nbytes(x);
+        const char * y0 = (const char *) y->data; const char * y1 = y0 + ggml_nbytes(y);
+        return x0 < y1 && y0 < x1;
+    };
+    for (const ggml_tensor * in : { f, cur, msg }) {
+        if (overlap(n[6], in) && n[6]->data != in->data) {
+            return -1;
+        }
+    }
+    a.forget = f;
+    a.gain   = n[3];
+    a.cur    = cur;
+    a.msg    = msg;
+    a.dst    = (ggml_tensor *) n[6];
+    *mm      = (ggml_tensor *) n[3];
     return last;
 }
 
@@ -6148,6 +6202,24 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, &out_idx, 1)) {
                 ggml_cuda_op_l2_clip(*cuda_ctx, args);
                 return n - 1;
+            }
+        }
+    }
+
+    static const bool loop_ctl_off = getenv("GGML_CUDA_NO_LOOP_CTL_FUSION") != nullptr;
+    if (!loop_ctl_off && node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_TANH) {
+        ggml_cuda_loop_ctl_args args;
+        ggml_tensor * mm = nullptr;
+        const int last = ggml_cuda_match_loop_ctl(cgraph, i, args, &mm);
+        if (last > 0) {
+            // run the gain MUL_MAT into scratch: its own buffer may hold f, cur or msg, which are still needed
+            ggml_cuda_pool_alloc<char> scratch(cuda_ctx->pool(), ggml_nbytes(mm));
+            ggml_tensor mm_tmp = *mm;
+            mm_tmp.data = scratch.get();
+            if (ggml_cuda_compute_forward(*cuda_ctx, &mm_tmp)) {
+                args.gain = &mm_tmp;
+                ggml_cuda_op_loop_ctl_mix(*cuda_ctx, args);
+                return last - i;
             }
         }
     }

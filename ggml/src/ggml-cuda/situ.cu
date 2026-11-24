@@ -1,7 +1,8 @@
 #include "situ.cuh"
 
 // situ(g, u) = b*tanh(g/b)*sigmoid(g) * lb*tanh(u/lb), with the expressions of scale_f32, op_tanh,
-// op_sigmoid and op_mul, so the result matches the 9 separate ops
+// op_sigmoid and op_mul and no contraction, so the result matches the 9 separate ops (the SCALE ops have
+// bias 0, where scale*x + bias rounds the same with or without contraction)
 static __global__ void situ_f32(
         const char * __restrict__ g, const char * __restrict__ u, float * __restrict__ dst, const int64_t k,
         const uint3 ne0, const uint3 ne1, const uint3 ne2,
@@ -9,6 +10,7 @@ static __global__ void situ_f32(
         const int64_t u_nb1, const int64_t u_nb2, const int64_t u_nb3,
         const float g_in, const float g_in_b, const float g_out, const float g_out_b,
         const float u_in, const float u_in_b, const float u_out, const float u_out_b) {
+#pragma clang fp contract(off)
     const int64_t i = (int64_t) blockDim.x*blockIdx.x + threadIdx.x;
     if (i >= k) {
         return;
@@ -25,7 +27,7 @@ static __global__ void situ_f32(
     const float sig = 1.0f / (1.0f + expf(-x));
     const float b   = u_out * tanhf(u_in * y + u_in_b) + u_out_b;
 
-    dst[i] = __fmul_rn(__fmul_rn(a, sig), b);
+    dst[i] = (a * sig) * b;
 }
 
 void ggml_cuda_op_situ(ggml_backend_cuda_context & ctx, const ggml_cuda_situ_args & a) {

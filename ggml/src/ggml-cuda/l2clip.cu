@@ -1,12 +1,13 @@
 #include "l2clip.cuh"
 
 // fused row L2-norm clip: MUL(scale) -> SQR -> SUM_ROWS -> SQRT -> SCALE -> FILL/DIV -> CLAMP -> MUL [-> MUL(tau)]
-// bit-identical to the separate ops: products are rounded alone and the row sum follows reduce_row_f32
+// bit-identical to the separate ops: no contraction (each op rounds on its own) and the row sum follows reduce_row_f32
 template <bool has_scale, bool has_tau>
 static __global__ void l2_clip_f32(
         const float * __restrict__ x, const float * __restrict__ s, const float * __restrict__ tau, float * __restrict__ dst,
         const int ncols, const uint3 s_nrows, const int s_stride, const uint3 tau_div,
         const float n_scale, const float n_bias, const float threshold, const float cmin, const float cmax) {
+#pragma clang fp contract(off)
     const int64_t row = blockIdx.x;
     const int     col = threadIdx.x;
 
@@ -19,7 +20,7 @@ static __global__ void l2_clip_f32(
 
     auto load_y = [&](const int i) -> float {
         if constexpr (has_scale) {
-            return __fmul_rn(xr[i], sr[i]);
+            return xr[i] * sr[i];
         } else {
             return xr[i];
         }
@@ -35,7 +36,7 @@ static __global__ void l2_clip_f32(
         for (int j = 0; j < num_unroll; ++j) {
             if (i < ncols) {
                 const float y = load_y(i);
-                temp[j] = __fmul_rn(y, y);
+                temp[j] = y * y;
             } else {
                 temp[j] = 0;
             }
@@ -63,9 +64,9 @@ static __global__ void l2_clip_f32(
     }
 
     for (int i = col; i < ncols; i += blockDim.x) {
-        float out = __fmul_rn(load_y(i), f);
+        float out = load_y(i) * f;
         if constexpr (has_tau) {
-            out = __fmul_rn(out, t);
+            out = out * t;
         }
         dr[i] = out;
     }

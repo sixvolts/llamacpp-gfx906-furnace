@@ -4493,6 +4493,44 @@ struct test_situ : public test_case {
     }
 };
 
+// inkling2_loop controller: (cur - tanh(Wf x)*cur) + tanh(Wg x)*msg
+struct test_loop_ctl : public test_case {
+    const int64_t n_embd;
+    const int64_t rank;
+    const int64_t n_tokens;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "LOOP_CTL";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, rank, n_tokens);
+    }
+
+    test_loop_ctl(int64_t n_embd = 256, int64_t rank = 16, int64_t n_tokens = 3)
+        : n_embd(n_embd), rank(rank), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * msg = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rank, n_tokens);
+        ggml_tensor * wf  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rank, n_embd);
+        ggml_tensor * wg  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rank, n_embd);
+        cur = ggml_scale(ctx, cur, 1.0f);
+        msg = ggml_scale(ctx, msg, 1.0f);
+        x   = ggml_scale(ctx, x, 1.0f);
+
+        ggml_tensor * gain   = ggml_tanh(ctx, ggml_mul_mat(ctx, wg, x));
+        ggml_tensor * forget = ggml_tanh(ctx, ggml_mul_mat(ctx, wf, x));
+        ggml_tensor * out = ggml_add(ctx, ggml_sub(ctx, cur, ggml_mul(ctx, forget, cur)), ggml_mul(ctx, gain, msg));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_rms_norm_mul_add : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
@@ -12743,6 +12781,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n_tok : {1, 5, 64}) {
         test_cases.emplace_back(new test_situ({ 1152, 8, n_tok }));
         test_cases.emplace_back(new test_situ({ 100, 3, n_tok }, 2.0f, 7.0f));
+    }
+    for (int64_t n_tok : {1, 4, 33}) {
+        test_cases.emplace_back(new test_loop_ctl(2304, 64, n_tok));
+        test_cases.emplace_back(new test_loop_ctl(256, 16, n_tok));
     }
     for (uint32_t n : {1, 511, 1025, 8192, 33*512}) {
         for (bool multi_add : {false, true}) {
