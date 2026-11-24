@@ -44,6 +44,7 @@
 #include "ggml-cuda/situ.cuh"
 #include "ggml-cuda/loopctl.cuh"
 #include "ggml-cuda/mixprep.cuh"
+#include "ggml-cuda/relbias.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
 #include "ggml-cuda/out-prod.cuh"
@@ -6130,6 +6131,121 @@ static int ggml_cuda_match_mix_prep(const ggml_cgraph * cgraph, int i, ggml_cuda
     return last;
 }
 
+// inkling2 relative-position bias: SUB(table, sink) -> CONT(PERMUTE 1,0,2,3) -> GET_ROWS(., pos) ->
+// CONT(PERMUTE 2,0,1,3 of [n_head, n_kv, n_tq, n_stream]) -> [CPY(mask) to f32] -> ADD(., mask) -> [CPY to f16];
+// returns the index of the last fused node, or -1
+static int ggml_cuda_match_rel_bias(const ggml_cgraph * cgraph, int i, ggml_cuda_rel_bias_args & a) {
+    const ggml_tensor * n[7];
+    int last = ggml_cuda_collect_compute_nodes(cgraph, i, 5, n);
+    if (last < 0) {
+        return -1;
+    }
+    const ggml_tensor * sub = n[0];
+    const ggml_tensor * c1  = n[1];
+    const ggml_tensor * gr  = n[2];
+    const ggml_tensor * c2  = n[3];
+    if (sub->op != GGML_OP_SUB || c1->op != GGML_OP_CONT || gr->op != GGML_OP_GET_ROWS || c2->op != GGML_OP_CONT) {
+        return -1;
+    }
+    const ggml_tensor * tbl  = sub->src[0];
+    const ggml_tensor * sink = sub->src[1];
+    const ggml_tensor * pos  = gr->src[1];
+    const int64_t D = tbl->ne[0];
+    const int64_t H = tbl->ne[1];
+    const int64_t T = tbl->ne[2];
+    const size_t  f = sizeof(float);
+    if (tbl->type != GGML_TYPE_F32 || sub->type != GGML_TYPE_F32 || c1->type != GGML_TYPE_F32 || gr->type != GGML_TYPE_F32 ||
+        c2->type != GGML_TYPE_F32 || sink->type != GGML_TYPE_F32 || pos->type != GGML_TYPE_I32 ||
+        tbl->ne[3] != 1 || !ggml_is_contiguous(tbl) || !ggml_are_same_shape(tbl, sub) || !ggml_is_contiguous(sub) ||
+        sink->ne[0] != 1 || sink->ne[1] != H || sink->ne[2] != T || sink->ne[3] != 1) {
+        return -1;
+    }
+    // c1 = cont(permute(sub, 1, 0, 2, 3)): [H, D, T]
+    const ggml_tensor * p1 = c1->src[0];
+    if (p1->data != sub->data || p1->ne[0] != H || p1->ne[1] != D || p1->ne[2] != T || p1->ne[3] != 1 ||
+        p1->nb[0] != sub->nb[1] || p1->nb[1] != sub->nb[0] || p1->nb[2] != sub->nb[2] || !ggml_is_contiguous(c1)) {
+        return -1;
+    }
+    // gr = get_rows(c1, pos): [H, n_kv, T]
+    const int64_t n_kv = pos->ne[0];
+    if (gr->src[0] != c1 || pos->ne[1] != T || pos->ne[2] != 1 || pos->ne[3] != 1 ||
+        gr->ne[0] != H || gr->ne[1] != n_kv || gr->ne[2] != T || gr->ne[3] != 1 || !ggml_is_contiguous(gr)) {
+        return -1;
+    }
+    // c2 = cont(permute(reshape(gr, H, n_kv, n_tq, n_stream), 2, 0, 1, 3)): [n_kv, n_tq, H, n_stream]
+    const ggml_tensor * p2 = c2->src[0];
+    const int64_t n_tq = p2->ne[1];
+    const int64_t n_st = p2->ne[3];
+    if (p2->data != gr->data || p2->ne[0] != n_kv || p2->ne[2] != H || n_tq*n_st != T ||
+        p2->nb[0] != (size_t) H*f || p2->nb[1] != (size_t) (H*n_kv)*f || p2->nb[2] != f || p2->nb[3] != (size_t) (H*n_kv*n_tq)*f ||
+        !ggml_is_contiguous(c2) || !ggml_are_same_shape(c2, p2)) {
+        return -1;
+    }
+    // the mask, optionally cast to f32 first
+    const ggml_tensor * mask = nullptr;
+    const ggml_tensor * add  = nullptr;
+    const ggml_tensor * cast = nullptr;
+    if (n[4]->op == GGML_OP_CPY && n[4]->type == GGML_TYPE_F32 && n[4]->src[0]->type == GGML_TYPE_F16) {
+        cast = n[4];
+        last = ggml_cuda_collect_compute_nodes(cgraph, i, 6, n);
+        if (last < 0) {
+            return -1;
+        }
+        add = n[5];
+        if (add->op != GGML_OP_ADD || add->src[1] != cast || !ggml_are_same_shape(cast, cast->src[0]) || !ggml_is_contiguous(cast)) {
+            return -1;
+        }
+        mask = cast->src[0];
+    } else {
+        add = n[4];
+        if (add->op != GGML_OP_ADD || add->src[1]->type != GGML_TYPE_F32) {
+            return -1;
+        }
+        mask = add->src[1];
+    }
+    if (add->src[0] != c2 || add->type != GGML_TYPE_F32 || !ggml_are_same_shape(add, c2) || !ggml_is_contiguous(add) ||
+        mask->ne[0] != n_kv || mask->ne[2] != 1 || n_tq % mask->ne[1] != 0 || n_st % mask->ne[3] != 0 ||
+        mask->nb[0] != ggml_type_size(mask->type)) {
+        return -1;
+    }
+    const ggml_tensor * out = add;
+    // an optional cast of the sum to f16
+    {
+        const ggml_tensor * m[1];
+        const int idx = ggml_cuda_collect_compute_nodes(cgraph, last + 1, 1, m);
+        if (idx > 0 && m[0]->op == GGML_OP_CPY && m[0]->src[0] == add && m[0]->type == GGML_TYPE_F16 &&
+                ggml_are_same_shape(m[0], add) && ggml_is_contiguous(m[0]) &&
+                ggml_cuda_tensor_use_count(cgraph, add) == 1 && !(add->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            out  = m[0];
+            last = idx;
+        }
+    }
+    for (const ggml_tensor * t : { sub, c1, gr, c2, cast }) {
+        // a cast's CPY lists itself as src[1], which counts as one more use
+        const int uses = t && t->op == GGML_OP_CPY && t->src[1] == t ? 2 : 1;
+        if (t && (ggml_cuda_tensor_use_count(cgraph, t) != uses || (t->flags & GGML_TENSOR_FLAG_OUTPUT))) {
+            return -1;
+        }
+    }
+    // every thread gathers from the table, so the output must not overlap any input
+    auto overlap = [](const ggml_tensor * x, const ggml_tensor * y) {
+        const char * x0 = (const char *) x->data; const char * x1 = x0 + ggml_nbytes(x);
+        const char * y0 = (const char *) y->data; const char * y1 = y0 + ggml_nbytes(y);
+        return x0 < y1 && y0 < x1;
+    };
+    for (const ggml_tensor * in : { tbl, sink, pos, mask }) {
+        if (overlap(out, in)) {
+            return -1;
+        }
+    }
+    a.table = tbl;
+    a.sink  = sink;
+    a.pos   = pos;
+    a.mask  = mask;
+    a.dst   = (ggml_tensor *) out;
+    return last;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     ggml_tensor * node = cgraph->nodes[i];
@@ -6330,6 +6446,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ggml_cuda_op_l2_clip(*cuda_ctx, args);
                 return n - 1;
             }
+        }
+    }
+
+    static const bool rel_bias_off = getenv("GGML_CUDA_NO_REL_BIAS_FUSION") != nullptr;
+    if (!rel_bias_off && node->op == GGML_OP_SUB) {
+        ggml_cuda_rel_bias_args args;
+        const int last = ggml_cuda_match_rel_bias(cgraph, i, args);
+        if (last > 0) {
+            ggml_cuda_op_rel_bias(*cuda_ctx, args);
+            return last - i;
         }
     }
 

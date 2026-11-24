@@ -4606,6 +4606,70 @@ struct test_mix_prep : public test_case {
     }
 };
 
+// inkling2 relative-position bias: SUB -> CONT(PERMUTE) -> GET_ROWS -> CONT(PERMUTE) -> [cast mask] -> ADD -> [cast]
+struct test_rel_bias : public test_case {
+    const int64_t n_dist;
+    const int64_t n_head;
+    const int64_t n_kv;
+    const int64_t n_tokens;
+    const int64_t n_stream;
+    const bool    f16; // f16 mask and output (flash attention), else f32
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "REL_BIAS";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR6(n_dist, n_head, n_kv, n_tokens, n_stream, f16);
+    }
+
+    test_rel_bias(int64_t n_dist = 1025, int64_t n_head = 24, int64_t n_kv = 256, int64_t n_tokens = 1, int64_t n_stream = 1, bool f16 = true)
+        : n_dist(n_dist), n_head(n_head), n_kv(n_kv), n_tokens(n_tokens), n_stream(n_stream), f16(f16) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(1234);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::uniform_int_distribution<int32_t> dist(0, (int32_t) n_dist - 1);
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (auto & v : data) {
+                    v = dist(rng);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * table = ggml_scale(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_dist, n_head, n_tokens), 1.0f);
+        ggml_tensor * sinks = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_head, n_tokens), 1.0f);
+        ggml_tensor * pos   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, n_tokens);
+        ggml_tensor * mask  = ggml_new_tensor_4d(ctx, f16 ? GGML_TYPE_F16 : GGML_TYPE_F32, n_kv, n_tokens/n_stream, 1, n_stream);
+
+        table = ggml_sub(ctx, table, ggml_reshape_3d(ctx, sinks, 1, n_head, n_tokens));
+        table = ggml_cont(ctx, ggml_permute(ctx, table, 1, 0, 2, 3));
+
+        ggml_tensor * kq_b = ggml_get_rows(ctx, table, pos);
+        kq_b = ggml_reshape_4d(ctx, kq_b, n_head, n_kv, n_tokens/n_stream, n_stream);
+        kq_b = ggml_cont(ctx, ggml_permute(ctx, kq_b, 2, 0, 1, 3));
+
+        if (f16) {
+            mask = ggml_cast(ctx, mask, GGML_TYPE_F32);
+        }
+        ggml_tensor * out = ggml_add(ctx, kq_b, mask);
+        if (f16) {
+            out = ggml_cast(ctx, out, GGML_TYPE_F16);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_rms_norm_mul_add : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
@@ -12870,6 +12934,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mix_prep(2304, nb, n_tok));
         }
         test_cases.emplace_back(new test_mix_prep(200, 2, n_tok)); // scalar norm path
+    }
+    for (bool f16 : {true, false}) {
+        for (int64_t n_tok : {1, 4, 33}) {
+            test_cases.emplace_back(new test_rel_bias(1025, 24, 256, n_tok, 1, f16));
+            test_cases.emplace_back(new test_rel_bias(4097, 8, 300, n_tok, 1, f16));
+        }
+        test_cases.emplace_back(new test_rel_bias(1025, 24, 256, 4, 2, f16));
     }
     for (uint32_t n : {1, 511, 1025, 8192, 33*512}) {
         for (bool multi_add : {false, true}) {
