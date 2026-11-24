@@ -4520,8 +4520,7 @@ struct test_loop_ctl : public test_case {
         ggml_tensor * wf  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rank, n_embd);
         ggml_tensor * wg  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rank, n_embd);
         cur = ggml_scale(ctx, cur, 1.0f);
-        msg = ggml_scale(ctx, msg, 1.0f);
-        x   = ggml_scale(ctx, x, 1.0f);
+        x   = ggml_scale(ctx, x, 1.0f); // msg stays a leaf: a node here would land inside the pattern
 
         ggml_tensor * gain   = ggml_tanh(ctx, ggml_mul_mat(ctx, wg, x));
         ggml_tensor * forget = ggml_tanh(ctx, ggml_mul_mat(ctx, wf, x));

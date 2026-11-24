@@ -6779,6 +6779,59 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // MUL_MAT(forget) followed by the loop controller tail, whose gain MUL_MAT reads the same gate
+    static const bool loop_ctl_mm_off = getenv("GGML_CUDA_NO_LOOP_CTL_MM_FUSION") != nullptr;
+    if (!loop_ctl_mm_off && node->op == GGML_OP_MUL_MAT) {
+        const ggml_tensor * nx[1];
+        const int j = ggml_cuda_collect_compute_nodes(cgraph, i + 1, 1, nx);
+        ggml_cuda_loop_ctl_args args;
+        ggml_tensor * gain = nullptr;
+        const int last = j > 0 && nx[0]->op == GGML_OP_UNARY && nx[0]->src[0] == node ? ggml_cuda_match_loop_ctl(cgraph, j, args, &gain) : -1;
+        const ggml_tensor * wf = node->src[0];
+        const ggml_tensor * x  = node->src[1];
+        if (last > 0 && args.forget == node && gain->src[1] == x) {
+            const ggml_tensor * wg = gain->src[0];
+            const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+            const int ws = ggml_cuda_info().devices[cuda_ctx->device].warp_size;
+            const int64_t K = wf->ne[0];
+            const int64_t T = x->ne[1];
+            if (wf->type == GGML_TYPE_F32 && wg->type == GGML_TYPE_F32 && ggml_are_same_shape(wf, wg) &&
+                ggml_is_contiguous(wf) && ggml_is_contiguous(wg) && wf->ne[2] == 1 && wf->ne[3] == 1 &&
+                x->type == GGML_TYPE_F32 && x->ne[0] == K && x->ne[2] == 1 && x->ne[3] == 1 && x->nb[0] == sizeof(float) &&
+                x->nb[1] % (2*sizeof(float)) == 0 && ggml_cuda_is_aligned(x, 8) && T >= 1 && T <= 8 && ws == 32 &&
+                ggml_cuda_should_use_mmvf(wf, cc, ws, T) && ggml_cuda_should_use_mmvf(wg, cc, ws, T) &&
+                ggml_cuda_mmvf_block_size(K, cc, ws) == 32 &&
+                ggml_cuda_tensor_use_count(cgraph, node) == 1 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                const ggml_tensor * dst = args.dst;
+                auto overlap = [](const ggml_tensor * p, const ggml_tensor * q) {
+                    const char * p0 = (const char *) p->data; const char * p1 = p0 + ggml_nbytes(p);
+                    const char * q0 = (const char *) q->data; const char * q1 = q0 + ggml_nbytes(q);
+                    return p0 < q1 && q0 < p1;
+                };
+                // each output element is read (cur, msg) and written by one thread, so exact aliasing is fine
+                bool ok = !overlap(dst, x) && !overlap(dst, wf) && !overlap(dst, wg);
+                for (const ggml_tensor * in : { args.cur, args.msg }) {
+                    ok = ok && (!overlap(dst, in) || dst->data == in->data);
+                }
+                if (ok && args.cur->ne[0] == wf->ne[1] && args.cur->ne[1] == T) {
+                    ggml_cuda_loop_ctl_mm_args m;
+                    m.wf   = (const float *) wf->data;
+                    m.wg   = (const float *) wg->data;
+                    m.gate = (const float *) x->data;
+                    m.cur  = (const float *) args.cur->data;
+                    m.msg  = (const float *) args.msg->data;
+                    m.dst  = (float *) dst->data;
+                    m.K    = K;
+                    m.E    = wf->ne[1];
+                    m.T    = T;
+                    m.gate_stride = x->nb[1] / sizeof(float);
+                    ggml_cuda_op_loop_ctl_mm(*cuda_ctx, m);
+                    return last - i;
+                }
+            }
+        }
+    }
+
     static const bool l2_clip_off = getenv("GGML_CUDA_NO_L2_CLIP_FUSION") != nullptr;
     if (!l2_clip_off && (node->op == GGML_OP_MUL || node->op == GGML_OP_SQR)) {
         ggml_cuda_l2_clip_args args;
