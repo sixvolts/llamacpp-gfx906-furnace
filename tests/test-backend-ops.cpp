@@ -13076,7 +13076,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n_tok : {1, 3, 32, 40}) {
         test_cases.emplace_back(new test_dyn_conv(1024, 8, 4, n_tok));
     }
-    for (int64_t n_tok : {1, 2, 9}) {
+    for (int64_t n_tok : {1, 2, 9, 40, 512}) {
         for (int64_t n_seqs : {1, 3}) {
             test_cases.emplace_back(new test_conv_store(1024, 4, n_tok, n_seqs));
             test_cases.emplace_back(new test_conv_store(2304, 4, n_tok, n_seqs));
