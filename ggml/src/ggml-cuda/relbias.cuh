@@ -12,6 +12,7 @@ struct ggml_cuda_rel_bias_args {
     float             * fill  = nullptr; // optional: a following FILL of the f32 sinks, written by the first threads
     int64_t             n_fill = 0;
     float               fill_val = 0.0f;
+    bool                via_scratch = false; // dst overlaps an input: compute into scratch, then copy
 };
 
 void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_cuda_rel_bias_args & args);

@@ -43,11 +43,16 @@ template <typename T_mask, typename T_dst>
 static void rel_bias_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_rel_bias_args & a) {
     const ggml_tensor * dst = a.dst;
     const int64_t k = ggml_nelements(dst);
+    ggml_cuda_pool_alloc<char> scratch(ctx.pool());
+    char * out = (char *) dst->data;
+    if (a.via_scratch) {
+        out = scratch.alloc(ggml_nbytes(dst));
+    }
     GGML_ASSERT(k <= UINT32_MAX && a.n_fill <= k);
     const int block = 256;
     rel_bias_f32<T_mask, T_dst><<<(k + block - 1)/block, block, 0, ctx.stream()>>>(
         (const char *) a.table->data, (const char *) a.sink->data, (const char *) a.pos->data, (const char *) a.mask->data,
-        (T_dst *) dst->data, k,
+        (T_dst *) out, k,
         init_fastdiv_values(dst->ne[0]), init_fastdiv_values(dst->ne[1]), init_fastdiv_values(dst->ne[2]), (int) dst->ne[1],
         a.table->nb[0], a.table->nb[1], a.table->nb[2],
         a.sink->nb[1], a.sink->nb[2],
@@ -55,6 +60,9 @@ static void rel_bias_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_rel
         (int) a.mask->ne[1], (int) a.mask->ne[3], a.mask->nb[0], a.mask->nb[1], a.mask->nb[3],
         a.fill, a.n_fill, a.fill_val);
     CUDA_CHECK(cudaGetLastError());
+    if (a.via_scratch) {
+        CUDA_CHECK(cudaMemcpyAsync(dst->data, out, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, ctx.stream()));
+    }
 }
 
 void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_cuda_rel_bias_args & a) {

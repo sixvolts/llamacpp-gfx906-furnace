@@ -6749,16 +6749,15 @@ static int ggml_cuda_match_rel_bias(const ggml_cgraph * cgraph, int i, ggml_cuda
             return -1;
         }
     }
-    // every thread gathers from the table, so the output must not overlap any input
+    // every thread gathers from the table: an output that overlaps an input goes through scratch (a.via_scratch)
     auto overlap = [](const ggml_tensor * x, const ggml_tensor * y) {
         const char * x0 = (const char *) x->data; const char * x1 = x0 + ggml_nbytes(x);
         const char * y0 = (const char *) y->data; const char * y1 = y0 + ggml_nbytes(y);
         return x0 < y1 && y0 < x1;
     };
+    a.via_scratch = false;
     for (const ggml_tensor * in : { tbl, sink, pos, mask }) {
-        if (overlap(out, in)) {
-            return -1;
-        }
+        a.via_scratch = a.via_scratch || overlap(out, in);
     }
     a.table = tbl;
     a.sink  = sink;
@@ -6776,6 +6775,7 @@ static int ggml_cuda_match_rel_bias(const ggml_cgraph * cgraph, int i, ggml_cuda
             for (const ggml_tensor * in : { tbl, sink, pos, mask, (const ggml_tensor *) out }) {
                 clash = clash || overlap(fl, in);
             }
+            clash = clash || a.via_scratch;
             if (!clash) {
                 a.fill     = (float *) fl->data;
                 a.n_fill   = ggml_nelements(fl);
