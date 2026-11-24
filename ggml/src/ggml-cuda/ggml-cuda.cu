@@ -43,6 +43,7 @@
 #include "ggml-cuda/l2clip.cuh"
 #include "ggml-cuda/situ.cuh"
 #include "ggml-cuda/loopctl.cuh"
+#include "ggml-cuda/mixprep.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
 #include "ggml-cuda/out-prod.cuh"
@@ -6048,6 +6049,87 @@ static int ggml_cuda_match_ssm_conv_resid(const ggml_cgraph * cgraph, int i, con
     return last;
 }
 
+
+// inkling2 mix(): CONCAT(b_k, ... CONCAT(b_0, cur)) along dim 1 -> RMS_NORM -> CONT(TRANSPOSE(norm));
+// returns the index of the CONT or -1
+static int ggml_cuda_match_mix_prep(const ggml_cgraph * cgraph, int i, ggml_cuda_mix_prep_args & a) {
+    const ggml_tensor * chain[GGML_CUDA_MIX_PREP_MAX_STATES];
+    int nc   = 0;
+    int last = -1;
+    int k    = i;
+    // the concat chain
+    for (;;) {
+        const ggml_tensor * n[1];
+        const int idx = ggml_cuda_collect_compute_nodes(cgraph, k, 1, n);
+        if (idx < 0 || n[0]->op != GGML_OP_CONCAT) {
+            break;
+        }
+        if (ggml_get_op_params_i32(n[0], 0) != 1 || (nc > 0 && n[0]->src[1] != chain[nc - 1]) || nc + 1 >= GGML_CUDA_MIX_PREP_MAX_STATES) {
+            break;
+        }
+        chain[nc++] = n[0];
+        k = idx + 1;
+    }
+    if (nc == 0) {
+        return -1;
+    }
+    const ggml_tensor * n[2];
+    last = ggml_cuda_collect_compute_nodes(cgraph, k, 2, n);
+    if (last < 0) {
+        return -1;
+    }
+    const ggml_tensor * norm = n[0];
+    const ggml_tensor * cont = n[1];
+    const ggml_tensor * top  = chain[nc - 1];
+    if (norm->op != GGML_OP_RMS_NORM || norm->src[0] != top || cont->op != GGML_OP_CONT ||
+        cont->src[0]->op != GGML_OP_TRANSPOSE || cont->src[0]->src[0] != norm) {
+        return -1;
+    }
+    const int64_t ncols = norm->ne[0];
+    const int64_t ntok  = norm->ne[2];
+    if (norm->ne[1] != nc + 1 || norm->ne[3] != 1 || norm->type != GGML_TYPE_F32 || cont->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(norm) || !ggml_is_contiguous(cont) || !ggml_is_contiguous(top)) {
+        return -1;
+    }
+    for (int c = 0; c < nc; ++c) {
+        if (ggml_cuda_tensor_use_count(cgraph, chain[c]) != 1 || (chain[c]->flags & GGML_TENSOR_FLAG_OUTPUT) || chain[c]->type != GGML_TYPE_F32) {
+            return -1;
+        }
+    }
+    // the states in order: the newest block first, cur last
+    const ggml_tensor * src[GGML_CUDA_MIX_PREP_MAX_STATES];
+    for (int c = 0; c < nc; ++c) {
+        src[c] = chain[nc - 1 - c]->src[0];
+    }
+    src[nc] = chain[0]->src[1];
+    auto overlap = [](const ggml_tensor * x, const ggml_tensor * y) {
+        const char * x0 = (const char *) x->data; const char * x1 = x0 + ggml_nbytes(x);
+        const char * y0 = (const char *) y->data; const char * y1 = y0 + ggml_nbytes(y);
+        return x0 < y1 && y0 < x1;
+    };
+    if (overlap(norm, cont)) {
+        return -1;
+    }
+    for (int s = 0; s <= nc; ++s) {
+        const ggml_tensor * x = src[s];
+        if (x->type != GGML_TYPE_F32 || x->ne[0] != ncols || x->ne[1] != 1 || x->ne[2] != ntok || x->ne[3] != 1 ||
+            x->nb[0] != sizeof(float) || overlap(x, norm) || overlap(x, cont)) {
+            return -1;
+        }
+        a.srcs.ptr[s]    = (const float *) x->data;
+        a.srcs.stride[s] = x->nb[2] / sizeof(float);
+    }
+    memcpy(&a.eps, norm->op_params, sizeof(float));
+    a.norm  = (ggml_tensor *) norm;
+    a.trans = (ggml_tensor *) cont;
+    // the path rms_norm_f32_dispatch would take for this input and output
+    a.vec = ncols % 4 == 0 && ncols/4 <= 1024 && ((uintptr_t) norm->data % 16) == 0 && ggml_cuda_is_aligned(top, 16);
+    if (ncols % 4 == 0 && ncols/4 > 1024 && ((uintptr_t) norm->data % 16) == 0 && ggml_cuda_is_aligned(top, 16)) {
+        return -1; // vector path with several float4 per thread, not mirrored
+    }
+    return last;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     ggml_tensor * node = cgraph->nodes[i];
@@ -6248,6 +6330,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ggml_cuda_op_l2_clip(*cuda_ctx, args);
                 return n - 1;
             }
+        }
+    }
+
+    static const bool mix_prep_off = getenv("GGML_CUDA_NO_MIX_PREP_FUSION") != nullptr;
+    if (!mix_prep_off && node->op == GGML_OP_CONCAT) {
+        ggml_cuda_mix_prep_args args;
+        const int last = ggml_cuda_match_mix_prep(cgraph, i, args);
+        if (last > 0) {
+            ggml_cuda_op_mix_prep(*cuda_ctx, args);
+            return last - i;
         }
     }
 

@@ -4565,6 +4565,47 @@ struct test_ssm_conv_resid : public test_case {
     }
 };
 
+// inkling2 mix() inputs: CONCAT chain -> RMS_NORM -> CONT(TRANSPOSE), with the matmuls that read both
+struct test_mix_prep : public test_case {
+    const int64_t n_embd;
+    const int     n_blocks;
+    const int64_t n_tokens;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MIX_PREP";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, n_blocks, n_tokens);
+    }
+
+    test_mix_prep(int64_t n_embd = 2304, int n_blocks = 2, int64_t n_tokens = 1)
+        : n_embd(n_embd), n_blocks(n_blocks), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * query = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 3);
+        ggml_tensor * cur   = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens), 1.0f);
+        std::vector<ggml_tensor *> blocks;
+        for (int b = 0; b < n_blocks; ++b) {
+            blocks.push_back(ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens), 1.0f));
+        }
+
+        ggml_tensor * states = ggml_reshape_3d(ctx, cur, n_embd, 1, n_tokens);
+        for (ggml_tensor * block : blocks) {
+            states = ggml_concat(ctx, ggml_reshape_3d(ctx, block, n_embd, 1, n_tokens), states, 1);
+        }
+        states = ggml_rms_norm(ctx, states, 1e-6f);
+        ggml_tensor * queries = ggml_repeat(ctx, query, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
+        ggml_tensor * scores  = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, states, queries), nullptr, 1.0f/sqrtf(n_embd), 0.0f);
+        ggml_tensor * out = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, states)), scores);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_rms_norm_mul_add : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
@@ -12823,6 +12864,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n_tok : {1, 4, 8, 32, 33}) {
         test_cases.emplace_back(new test_ssm_conv_resid(1024, 4, n_tok));
         test_cases.emplace_back(new test_ssm_conv_resid(2304, 4, n_tok));
+    }
+    for (int64_t n_tok : {1, 3, 40}) {
+        for (int nb : {1, 2, 4}) {
+            test_cases.emplace_back(new test_mix_prep(2304, nb, n_tok));
+        }
+        test_cases.emplace_back(new test_mix_prep(200, 2, n_tok)); // scalar norm path
     }
     for (uint32_t n : {1, 511, 1025, 8192, 33*512}) {
         for (bool multi_add : {false, true}) {
