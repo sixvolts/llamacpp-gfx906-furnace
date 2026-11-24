@@ -6161,6 +6161,133 @@ static int ggml_cuda_rms_norm_vec_path(const ggml_tensor * norm) {
     return ncols/4 <= 1024 ? 1 : -1;
 }
 
+// the mul_mat_vec_f block size for rows of ncols (launch_mul_mat_vec_f_cuda)
+static int ggml_cuda_mmvf_block_size(int64_t ncols, int cc, int warp_size) {
+    int64_t best  = warp_size;
+    int64_t niter = (ncols + 2*warp_size - 1) / (2*warp_size);
+    int64_t max_bs = 256;
+    if (cc > GGML_CUDA_CC_OFFSET_AMD && cc < GGML_CUDA_CC_RDNA1) {
+        max_bs = 128;
+    }
+    for (int64_t bs = 2*warp_size; bs <= max_bs; bs += warp_size) {
+        const int64_t n = (ncols + 2*bs - 1) / (2*bs);
+        if (n < niter) {
+            niter = n;
+            best  = bs;
+        }
+    }
+    return (int) best;
+}
+
+// after a matched mix prep (CONCAT chain -> RMS_NORM -> CONT(TRANSPOSE)) at index last:
+// [REPEAT(query)] -> MUL_MAT(norm, queries) -> SOFT_MAX -> MUL_MAT(trans, probs); returns the index of the
+// last MUL_MAT or -1
+static int ggml_cuda_match_mix_attn(const ggml_cgraph * cgraph, int last, const ggml_cuda_mix_prep_args & mp,
+        const ggml_tensor * norm, const ggml_tensor * trans, int cc, ggml_cuda_mix_attn_args & a) {
+    const ggml_tensor * n[4];
+    int idx = ggml_cuda_collect_compute_nodes(cgraph, last + 1, 4, n);
+    if (idx < 0) {
+        return -1;
+    }
+    int k = 0;
+    const ggml_tensor * rep = nullptr;
+    if (n[0]->op == GGML_OP_REPEAT) {
+        rep = n[k++];
+    } else {
+        idx = ggml_cuda_collect_compute_nodes(cgraph, last + 1, 3, n);
+    }
+    const ggml_tensor * m1 = n[k];
+    const ggml_tensor * sm = n[k + 1];
+    const ggml_tensor * m2 = n[k + 2];
+    const int64_t E = mp.ncols;
+    const int64_t S = mp.nstates;
+    const int64_t T = mp.ntok;
+    if (m1->op != GGML_OP_MUL_MAT || sm->op != GGML_OP_SOFT_MAX || m2->op != GGML_OP_MUL_MAT ||
+        m1->src[0] != norm || sm->src[0] != m1 || m2->src[0] != trans || m2->src[1] != sm ||
+        (rep && m1->src[1] != rep) || sm->src[1] != nullptr || sm->src[2] != nullptr) {
+        return -1;
+    }
+    const ggml_tensor * q = rep ? rep->src[0] : m1->src[1];
+    const int64_t nq = m1->ne[1];
+    float sm_scale, max_bias;
+    memcpy(&sm_scale, (const float *) sm->op_params + 0, sizeof(float));
+    memcpy(&max_bias, (const float *) sm->op_params + 1, sizeof(float));
+    if (max_bias != 0.0f || nq > GGML_CUDA_MIX_ATTN_MAX_Q || S > GGML_CUDA_MIX_PREP_MAX_STATES || !mp.vec ||
+        q->type != GGML_TYPE_F32 || q->ne[0] != E || q->ne[1] != nq || q->ne[3] != 1 || (q->ne[2] != 1 && q->ne[2] != T) ||
+        !ggml_is_contiguous(q) || (!rep && q->ne[2] != T) ||
+        m1->ne[0] != S || m1->ne[2] != T || m1->ne[3] != 1 || m1->type != GGML_TYPE_F32 || !ggml_is_contiguous(m1) ||
+        !ggml_are_same_shape(sm, m1) || sm->type != GGML_TYPE_F32 || !ggml_is_contiguous(sm) ||
+        m2->ne[0] != E || m2->ne[1] != nq || m2->ne[2] != T || m2->ne[3] != 1 || m2->type != GGML_TYPE_F32 || !ggml_is_contiguous(m2)) {
+        return -1;
+    }
+    if (rep && (rep->type != GGML_TYPE_F32 || !ggml_is_contiguous(rep) || !ggml_are_same_shape(rep, m1->src[1]))) {
+        return -1;
+    }
+    // norm feeds the TRANSPOSE and m1; everything else in the chain only its successor
+    if (ggml_cuda_tensor_use_count(cgraph, norm) != 2 || (norm->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return -1;
+    }
+    for (const ggml_tensor * t : { (const ggml_tensor *) trans, m1, sm, rep }) {
+        if (t && (ggml_cuda_tensor_use_count(cgraph, t) != 1 || (t->flags & GGML_TENSOR_FLAG_OUTPUT))) {
+            return -1;
+        }
+    }
+    // the kernels upstream would launch: mul_mat_vec_f for the scores; for the output mul_mat_vec_f with one
+    // warp for even S, else the BLAS GEMM, replayed as a sequential fma (checked by the inkling2 gate)
+    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    if (!ggml_cuda_should_use_mmvf(norm, cc, warp_size, nq)) {
+        return -1;
+    }
+    const int score_block = ggml_cuda_mmvf_block_size(E, cc, warp_size);
+    if (warp_size != 32 || 1024 % score_block != 0) {
+        return -1;
+    }
+    bool seq_fma = false;
+    if (S % 2 == 0) {
+        if (!ggml_cuda_should_use_mmvf(trans, cc, warp_size, nq) || ggml_cuda_mmvf_block_size(S, cc, warp_size) != 32) {
+            return -1;
+        }
+    } else {
+        static const bool no_seq = getenv("GGML_CUDA_NO_MIX_ATTN_ODD") != nullptr;
+        if (no_seq || ggml_cuda_should_use_mmf(trans->type, cc, warp_size, trans->ne, trans->nb, nq, false)) {
+            return -1;
+        }
+        seq_fma = true;
+    }
+    // the output is written while every block reads its own states and the query
+    auto overlap = [](const ggml_tensor * x, const ggml_tensor * y) {
+        const char * x0 = (const char *) x->data; const char * x1 = x0 + ggml_nbytes(x);
+        const char * y0 = (const char *) y->data; const char * y1 = y0 + ggml_nbytes(y);
+        return x0 < y1 && y0 < x1;
+    };
+    if (overlap(m2, q)) {
+        return -1;
+    }
+    for (int s = 0; s < S; ++s) {
+        const char * p0 = (const char *) mp.srcs.ptr[s];
+        const char * p1 = p0 + (T - 1)*mp.srcs.stride[s]*sizeof(float) + E*sizeof(float);
+        const char * o0 = (const char *) m2->data;
+        const char * o1 = o0 + ggml_nbytes(m2);
+        if (o0 < p1 && p0 < o1) {
+            return -1;
+        }
+    }
+    a = {};
+    a.srcs         = mp.srcs;
+    a.query        = (const float *) q->data;
+    a.query_stride = q->ne[2] == 1 ? 0 : E*nq;
+    a.out          = (float *) m2->data;
+    a.ncols        = E;
+    a.nstates      = S;
+    a.nq           = nq;
+    a.ntok         = T;
+    a.eps          = mp.eps;
+    a.scale        = sm_scale;
+    a.score_block  = score_block;
+    a.out_seq_fma  = seq_fma;
+    return idx;
+}
+
 // inkling2 loop controller gate: CONCAT(RMS_NORM([CONT] a), RMS_NORM([CONT] b)) along dim 0, where the first
 // norm may also be computed earlier (then it is copied); returns the index of the CONCAT or -1
 static int ggml_cuda_match_ctl_prep(const ggml_cgraph * cgraph, int i, ggml_cuda_mix_prep_args & a) {
@@ -6717,6 +6844,18 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         ggml_cuda_mix_prep_args args;
         const int last = ggml_cuda_match_mix_prep(cgraph, i, args);
         if (last > 0) {
+            static const bool mix_attn_off = getenv("GGML_CUDA_NO_MIX_ATTN_FUSION") != nullptr;
+            if (!mix_attn_off) {
+                const ggml_tensor * cont = cgraph->nodes[last];
+                const ggml_tensor * norm = cont->src[0]->src[0];
+                ggml_cuda_mix_attn_args aa;
+                const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+                const int last2 = ggml_cuda_match_mix_attn(cgraph, last, args, norm, cont, cc, aa);
+                if (last2 > 0) {
+                    ggml_cuda_op_mix_attn(*cuda_ctx, aa);
+                    return last2 - i;
+                }
+            }
             ggml_cuda_op_mix_prep(*cuda_ctx, args);
             return last - i;
         }
