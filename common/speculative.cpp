@@ -1293,6 +1293,15 @@ public:
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
 
+        // one block width for every drafting sequence (the DSpark head needs equal-size blocks): the widest of the
+        // per-call caps that common_speculative_draft publishes on dp.n_max, at most the configured n_max
+        int32_t n_draft_block = 0;
+        for (const auto & dpx : dparams) {
+            if (dpx.drafting) {
+                n_draft_block = std::max(n_draft_block, dpx.n_max > 0 ? std::min(params.n_max, dpx.n_max) : params.n_max);
+            }
+        }
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
@@ -1303,7 +1312,7 @@ public:
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = n_draft_block;
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -1488,6 +1497,15 @@ public:
 
         block_state.clear();
 
+        // one block width for every drafting sequence (the DSpark head needs equal-size blocks): the widest of the
+        // per-call caps that common_speculative_draft publishes on dp.n_max, at most the configured n_max
+        int32_t n_draft_block = 0;
+        for (const auto & dpx : dparams) {
+            if (dpx.drafting) {
+                n_draft_block = std::max(n_draft_block, dpx.n_max > 0 ? std::min(params.n_max, dpx.n_max) : params.n_max);
+            }
+        }
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
@@ -1512,7 +1530,7 @@ public:
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = n_draft_block;
             const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
 
             // all blocks share one decode: a block that does not fit in the draft context fails every sequence's draft
@@ -1670,6 +1688,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
 
+        // one block width for every drafting sequence (the DSpark head needs equal-size blocks): the widest of the
+        // per-call caps that common_speculative_draft publishes on dp.n_max, at most the configured n_max
+        int32_t n_draft_block = 0;
+        for (const auto & dpx : dparams) {
+            if (dpx.drafting) {
+                n_draft_block = std::max(n_draft_block, dpx.n_max > 0 ? std::min(params.n_max, dpx.n_max) : params.n_max);
+            }
+        }
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
@@ -1680,7 +1707,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = n_draft_block;
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -2887,6 +2914,13 @@ struct common_speculative {
     std::vector<common_speculative_impl *> impl_last;
 
     std::vector<double> synth_probs;
+
+    // adaptive draft length: acceptance is strongly workload dependent and a draft longer than the target
+    // will accept widens the verification batch for nothing, so size the next draft from an EMA of the
+    // accepted draft tokens of each sequence
+    std::vector<float> acc_ema;
+    int32_t            n_max_cap = 0;
+    bool               adaptive  = false;
 };
 
 static common_ngram_map get_common_ngram_map(
@@ -3492,6 +3526,16 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
+
+    // start at full depth and let the first steps pull it down. Only engage when the cap leaves room to tune:
+    // at a small cap (MTP's default 3) the controller can only wander off the optimum
+    constexpr int32_t n_max_adaptive_min = 4;
+    result->n_max_cap = n_max_effective;
+    result->adaptive  = n_max_effective >= n_max_adaptive_min && getenv("LLAMA_SPEC_NO_ADAPTIVE") == nullptr;
+    result->acc_ema.assign(n_seq, (float) n_max_effective);
+    if (result->adaptive) {
+        SPC_INF("adaptive draft length enabled (cap = %d, set LLAMA_SPEC_NO_ADAPTIVE=1 to disable)\n", n_max_effective);
+    }
     const auto rates = common_speculative_synth_rates_resolve(&params, n_max_effective);
 
     std::vector<std::string> rates_str;
@@ -3540,6 +3584,11 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         return;
     }
 
+    // a new request on this sequence starts optimistic again, not at the previous request's acceptance
+    if (spec->adaptive && seq_id >= 0 && seq_id < (llama_seq_id) spec->acc_ema.size()) {
+        spec->acc_ema[seq_id] = (float) spec->n_max_cap;
+    }
+
     for (auto & impl : spec->impls) {
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
         impl->begin(seq_id, prompt);
@@ -3581,6 +3630,20 @@ void common_speculative_draft(common_speculative * spec) {
 
         if (n_drafting == 0) {
             return;
+        }
+    }
+
+    // the per-sequence cap of this round: a little past what recent acceptance says will be accepted. The margin is
+    // multiplicative (wider where acceptance is high, where extra rows earn their verify cost) and the +1 lets it
+    // climb back after a fully accepted draft. It is published on dp.n_max for the draft, so block drafters build
+    // a narrower block instead of paying for positions that are cut afterwards.
+    std::vector<int32_t> n_max_saved(dparams.size());
+    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+        auto & dp = dparams[seq_id];
+        n_max_saved[seq_id] = dp.n_max;
+        if (spec->adaptive && dp.drafting) {
+            const int32_t n_ad = std::clamp((int32_t) std::lround(spec->acc_ema[seq_id] * 1.3f) + 1, 1, spec->n_max_cap);
+            dp.n_max = dp.n_max > 0 ? std::min(dp.n_max, n_ad) : n_ad;
         }
     }
 
@@ -3641,6 +3704,10 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
+    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+        dparams[seq_id].n_max = n_max_saved[seq_id];
+    }
+
     // these sequences failed to generate a draft
     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
         auto & dp = dparams[seq_id];
@@ -3677,6 +3744,12 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
 
         impl->accept(seq_id, n_accepted, false);
         impl->n_call_accept++;
+    }
+
+    // a draft was used for this sequence, so n_accepted is a real observation (~15 steps to converge)
+    if (spec->adaptive && seq_id >= 0 && seq_id < (llama_seq_id) spec->acc_ema.size()) {
+        constexpr float alpha = 0.2f;
+        spec->acc_ema[seq_id] = (1.0f - alpha)*spec->acc_ema[seq_id] + alpha*(float) n_accepted;
     }
 
     // accept with the rest of the implementations, using is_other == true
