@@ -26,7 +26,9 @@ struct ggml_cuda_ssm_conv_resid {
     const float * taps       = nullptr;
     int           head_dim   = 0;
     int           n_heads    = 0;
+    // optional ADD(res2, .) after the SCALE (the layer residual)
+    const float * res2       = nullptr;
 };
 
 void ggml_cuda_op_ssm_conv_resid(ggml_backend_cuda_context & ctx, ggml_tensor * conv, const ggml_tensor * res, ggml_tensor * scale,
-        const float * taps = nullptr, int n_heads = 0);
+        const float * taps = nullptr, int n_heads = 0, const ggml_tensor * res2 = nullptr, ggml_tensor * dst = nullptr);

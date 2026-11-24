@@ -74,6 +74,9 @@ static __global__ void ssm_conv_f32(const float * src0_ptr, const float * src1_p
             // the ADD(res, conv) and SCALE that follow, as their kernels compute them
             const float s = r.res[(bidx*n_t + i)*r.res_stride + bidy*split_d_inner + tid] + y;
             y = r.scale * s + r.bias;
+            if (r.res2) {
+                y = r.res2[(bidx*n_t + i)*r.res_stride + bidy*split_d_inner + tid] + y;
+            }
         }
         y_block[i * stride_y + tid] = y;
     }
@@ -570,7 +573,7 @@ void ggml_cuda_conv_step_graph_optimize(ggml_cgraph * cgraph) {
 }
 
 void ggml_cuda_op_ssm_conv_resid(ggml_backend_cuda_context & ctx, ggml_tensor * conv, const ggml_tensor * res, ggml_tensor * scale,
-        const float * taps, int n_heads) {
+        const float * taps, int n_heads, const ggml_tensor * res2, ggml_tensor * dst) {
     const ggml_tensor * src0 = conv->src[0];
     const ggml_tensor * src1 = conv->src[1];
 
@@ -591,8 +594,13 @@ void ggml_cuda_op_ssm_conv_resid(ggml_backend_cuda_context & ctx, ggml_tensor * 
     r.taps       = taps;
     r.n_heads    = n_heads;
     r.head_dim   = taps ? (int) (nr / n_heads) : 0;
+    r.res2       = res2 ? (const float *) res2->data : nullptr;
+    if (!dst) {
+        dst = scale;
+    }
+    GGML_ASSERT(ggml_is_contiguous(dst) && ggml_nelements(dst) == nr*n_t*n_s);
 
     // the output is the SCALE node, contiguous [nr, n_t, n_s]
     ssm_conv_f32_cuda<false>((const float *) src0->data, (const float *) src1->data, nullptr, src0->nb[0], src0->nb[1], src0->nb[2],
-        src1->nb[1], (float *) scale->data, sizeof(float), nr*sizeof(float), nr*n_t*sizeof(float), nc, nr, n_t, n_s, ctx.stream(), &r);
+        src1->nb[1], (float *) dst->data, sizeof(float), nr*sizeof(float), nr*n_t*sizeof(float), nc, nr, n_t, n_s, ctx.stream(), &r);
 }

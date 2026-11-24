@@ -6474,6 +6474,38 @@ static int ggml_cuda_match_conv_store(const ggml_cgraph * cgraph, int i, ggml_cu
     return last;
 }
 
+// an ADD(res2, scale) right after the fused convolution's SCALE at index last; returns the ADD's index or -1
+static int ggml_cuda_match_conv_post_add(const ggml_cgraph * cgraph, int last, const ggml_tensor * x, const ggml_tensor * w,
+        const ggml_tensor * taps, const ggml_tensor * res, const ggml_tensor ** res2) {
+    const ggml_tensor * scl = cgraph->nodes[last];
+    const ggml_tensor * n[1];
+    const int idx = ggml_cuda_collect_compute_nodes(cgraph, last + 1, 1, n);
+    if (idx < 0) {
+        return -1;
+    }
+    const ggml_tensor * add = n[0];
+    if (add->op != GGML_OP_ADD || add->src[1] != scl || add->type != GGML_TYPE_F32 || !ggml_is_contiguous(add) ||
+        !ggml_are_same_shape(add, scl) || ggml_cuda_tensor_use_count(cgraph, scl) != 1 || (scl->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return -1;
+    }
+    const ggml_tensor * r2 = add->src[0];
+    if (r2->type != GGML_TYPE_F32 || !ggml_is_contiguous(r2) || !ggml_are_same_shape(r2, add)) {
+        return -1;
+    }
+    auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * a0 = (const char *) a->data; const char * a1 = a0 + ggml_nbytes(a);
+        const char * b0 = (const char *) b->data; const char * b1 = b0 + ggml_nbytes(b);
+        return a0 < b1 && b0 < a1;
+    };
+    // each element's two residuals are read by the thread that writes it: exact aliases only
+    if ((overlap(add, r2) && add->data != r2->data) || (overlap(add, res) && add->data != res->data) ||
+        overlap(add, x) || overlap(add, w) || (taps && overlap(add, taps))) {
+        return -1;
+    }
+    *res2 = r2;
+    return idx;
+}
+
 // inkling2 dynamic short convolution: SSM_CONV, then per lag CONT(TRANSPOSE(VIEW(x))) -> MUL(., tap view) -> ADD to the sum,
 // then ADD(res, .) -> SCALE. The taps MUL_MAT may sit in between (it then runs first, into scratch).
 // returns the index of the SCALE or -1
@@ -7056,8 +7088,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 taps = (const float *) scratch.get();
             }
             if (ok) {
-                ggml_cuda_op_ssm_conv_resid(*cuda_ctx, node, dm.res, cgraph->nodes[last], taps, dm.n_heads);
-                return last - i;
+                static const bool post_add_off = getenv("GGML_CUDA_NO_CONV_POST_ADD_FUSION") != nullptr;
+                const ggml_tensor * res2 = nullptr;
+                const int last2 = post_add_off ? -1 :
+                    ggml_cuda_match_conv_post_add(cgraph, last, node->src[0], node->src[1], dm.taps_inside ? nullptr : dm.taps, dm.res, &res2);
+                ggml_cuda_op_ssm_conv_resid(*cuda_ctx, node, dm.res, cgraph->nodes[last], taps, dm.n_heads,
+                    res2, last2 > 0 ? cgraph->nodes[last2] : nullptr);
+                return (last2 > 0 ? last2 : last) - i;
             }
         }
     }
@@ -7067,8 +7104,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const ggml_tensor * res = nullptr;
         const int last = ggml_cuda_match_ssm_conv_resid(cgraph, i, &res);
         if (last > 0) {
-            ggml_cuda_op_ssm_conv_resid(*cuda_ctx, node, res, cgraph->nodes[last]);
-            return last - i;
+            static const bool post_add_off = getenv("GGML_CUDA_NO_CONV_POST_ADD_FUSION") != nullptr;
+            const ggml_tensor * res2 = nullptr;
+            const int last2 = post_add_off ? -1 : ggml_cuda_match_conv_post_add(cgraph, last, node->src[0], node->src[1], nullptr, res, &res2);
+            ggml_cuda_op_ssm_conv_resid(*cuda_ctx, node, res, cgraph->nodes[last], nullptr, 0, res2, last2 > 0 ? cgraph->nodes[last2] : nullptr);
+            return (last2 > 0 ? last2 : last) - i;
         }
     }
 
