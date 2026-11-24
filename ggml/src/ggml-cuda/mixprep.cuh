@@ -44,6 +44,11 @@ struct ggml_cuda_mix_attn_args {
 };
 
 #define GGML_CUDA_MIX_ATTN_MAX_Q 8
-#define GGML_CUDA_MIX_ATTN_MAX_SMEM (48*1024) // the staged states, beside the static buffers
+// the staged states, beside ~8.5 KB of static buffers: AMD has 64 KB of LDS per block, CUDA 48 KB without opt-in
+#ifdef GGML_USE_HIP
+#define GGML_CUDA_MIX_ATTN_MAX_SMEM (48*1024)
+#else
+#define GGML_CUDA_MIX_ATTN_MAX_SMEM (36*1024)
+#endif
 
 void ggml_cuda_op_mix_attn(ggml_backend_cuda_context & ctx, const ggml_cuda_mix_attn_args & args);

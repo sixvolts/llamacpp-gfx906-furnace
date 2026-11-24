@@ -6225,7 +6225,8 @@ static int ggml_cuda_match_mix_attn(const ggml_cgraph * cgraph, int last, const 
         return -1;
     }
     // norm feeds the TRANSPOSE and m1; everything else in the chain only its successor
-    if (ggml_cuda_tensor_use_count(cgraph, norm) != 2 || (norm->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+    if (ggml_cuda_tensor_use_count(cgraph, norm) != 2 || (norm->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+        ggml_cuda_tensor_use_count(cgraph, trans->src[0]) != 1) {
         return -1;
     }
     for (const ggml_tensor * t : { (const ggml_tensor *) trans, m1, sm, rep }) {
@@ -6249,8 +6250,12 @@ static int ggml_cuda_match_mix_attn(const ggml_cgraph * cgraph, int last, const 
             return -1;
         }
     } else {
+        // only where the replay was checked against the BLAS GEMM: hipBLAS/rocBLAS on the inkling2 state counts
         static const bool no_seq = getenv("GGML_CUDA_NO_MIX_ATTN_ODD") != nullptr;
-        if (no_seq || ggml_cuda_should_use_mmf(trans->type, cc, warp_size, trans->ne, trans->nb, nq, false)) {
+#ifndef GGML_USE_HIP
+        return -1;
+#endif
+        if (no_seq || (S != 3 && S != 5) || ggml_cuda_should_use_mmf(trans->type, cc, warp_size, trans->ne, trans->nb, nq, false)) {
             return -1;
         }
         seq_fma = true;
@@ -6532,8 +6537,8 @@ static int ggml_cuda_match_dyn_conv(const ggml_cgraph * cgraph, int i, ggml_cuda
     auto single = [&](const ggml_tensor * t) {
         return ggml_cuda_tensor_use_count(cgraph, t) == 1 && !(t->flags & GGML_TENSOR_FLAG_OUTPUT);
     };
-    auto through_reshape = [](const ggml_tensor * t, const ggml_tensor * of) {
-        return t == of || (t->op == GGML_OP_RESHAPE && t->src[0] == of);
+    auto through_reshape = [&](const ggml_tensor * t, const ggml_tensor * of) {
+        return t == of || (t->op == GGML_OP_RESHAPE && t->src[0] == of && single(t));
     };
     int k = i + 1;
     auto next = [&]() -> const ggml_tensor * {
@@ -6613,9 +6618,25 @@ static int ggml_cuda_match_dyn_conv(const ggml_cgraph * cgraph, int i, ggml_cuda
         return -1;
     }
     // the taps: [d_conv*n_heads, T] f32, only read here
-    if (mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm) || mm->ne[0] != d_conv*dm.n_heads || mm->ne[1] != T ||
-        (mm_inside && ggml_cuda_tensor_use_count(cgraph, mm) != 1)) {
+    if (mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm) || mm->ne[0] != d_conv*dm.n_heads || mm->ne[1] != T) {
         return -1;
+    }
+    // run into scratch, the taps MUL_MAT may only be read through one reshape by the d_conv tap views
+    if (mm_inside) {
+        const ggml_tensor * rs = nullptr;
+        for (int j = 0; j < cgraph->n_nodes; ++j) {
+            const ggml_tensor * u = cgraph->nodes[j];
+            if (u->op == GGML_OP_RESHAPE && u->src[0] == mm) {
+                if (rs) {
+                    return -1;
+                }
+                rs = u;
+            }
+        }
+        if (ggml_cuda_tensor_use_count(cgraph, mm) != 1 || !rs || ggml_cuda_tensor_use_count(cgraph, rs) != d_conv ||
+            (rs->flags & GGML_TENSOR_FLAG_OUTPUT) || (mm->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return -1;
+        }
     }
     auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
         const char * a0 = (const char *) a->data; const char * a1 = a0 + ggml_nbytes(a);
@@ -6972,7 +6993,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             const int ws = ggml_cuda_info().devices[cuda_ctx->device].warp_size;
             const int64_t K = wf->ne[0];
             const int64_t T = x->ne[1];
-            if (wf->type == GGML_TYPE_F32 && wg->type == GGML_TYPE_F32 && ggml_are_same_shape(wf, wg) &&
+            if (K % 2 == 0 && wf->type == GGML_TYPE_F32 && wg->type == GGML_TYPE_F32 && ggml_are_same_shape(wf, wg) &&
                 ggml_is_contiguous(wf) && ggml_is_contiguous(wg) && wf->ne[2] == 1 && wf->ne[3] == 1 &&
                 x->type == GGML_TYPE_F32 && x->ne[0] == K && x->ne[2] == 1 && x->ne[3] == 1 && x->nb[0] == sizeof(float) &&
                 x->nb[1] % (2*sizeof(float)) == 0 && ggml_cuda_is_aligned(x, 8) && T >= 1 && T <= 8 && ws == 32 &&
@@ -7029,7 +7050,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             node->type == node->src[0]->type && ggml_is_contiguous(node) && ggml_is_contiguous(node->src[0]) &&
             ggml_cuda_tensor_use_count(cgraph, node) == 1 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         const ggml_tensor * n[1];
-        const int last = ggml_cuda_collect_compute_nodes(cgraph, i + 1, 1, n);
+        int last = ggml_cuda_collect_compute_nodes(cgraph, i + 1, 1, n);
+        if (last > 0) {
+            // the consumer reads the REPEAT's source while writing its own output, which may reuse a freed source
+            const char * c0 = (const char *) n[0]->data; const char * c1 = c0 + ggml_nbytes(n[0]);
+            const char * s0 = (const char *) node->src[0]->data; const char * s1 = s0 + ggml_nbytes(node->src[0]);
+            if (c0 < s1 && s0 < c1) {
+                last = -1;
+            }
+        }
         if (last > 0 && n[0]->op == GGML_OP_MUL_MAT && n[0]->src[1] == node && n[0]->src[0] != node) {
             ggml_tensor mm = *n[0];
             mm.src[1] = node->src[0];

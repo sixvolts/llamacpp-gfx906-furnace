@@ -3,10 +3,16 @@
 #include "unary.cuh"
 
 // the MUL by a tap and the ADD to the running sum round separately, as the separate kernels do
+// (nvcc ignores the pragma, so CUDA uses the _rn intrinsics; on HIP those are header functions that can still be
+// contracted once inlined, so HIP uses plain operators under the pragma)
 static __device__ __forceinline__ float ssm_conv_add_tap(const float y, const float x, const float tap) {
 #pragma clang fp contract(off)
+#ifdef GGML_USE_HIP
     const float term = x * tap;
     return y + term;
+#else
+    return __fadd_rn(y, __fmul_rn(x, tap));
+#endif
 }
 
 template <bool apply_silu, size_t split_d_inner, size_t d_conv, bool resid = false>

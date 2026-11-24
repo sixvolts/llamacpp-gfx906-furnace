@@ -588,32 +588,11 @@ void launch_mul_mat_vec_f_cuda(
             const dim3 nb((nrows + rows_per_block - 1)/rows_per_block, 1, 1);
             const dim3 bd(rows_per_block*warp_size, 1, 1);
             const float * bias = (const float *) fusion.x_bias;
-            bool tmp_check = false;
             switch (block_size_best) {
-#define MMVF_WR(B) case B: mul_mat_vec_bf16_warp_rows<B><<<nb, bd, 0, stream>>>(x, y, bias, dst, ncols/2, stride_row, nrows); if (getenv("TMP_MMVF_CHECK")) { tmp_check = true; break; } return;
+#define MMVF_WR(B) case B: mul_mat_vec_bf16_warp_rows<B><<<nb, bd, 0, stream>>>(x, y, bias, dst, ncols/2, stride_row, nrows); return;
                 MMVF_WR(64) MMVF_WR(96) MMVF_WR(128) MMVF_WR(160) MMVF_WR(192) MMVF_WR(224) MMVF_WR(256)
 #undef MMVF_WR
                 default: break;
-            }
-            if (tmp_check) {
-                // TMP: rerun the block kernel into a copy and compare bitwise
-                std::vector<float> a(nrows), b(nrows);
-                CUDA_CHECK(cudaMemcpyAsync(a.data(), dst, nrows*sizeof(float), cudaMemcpyDeviceToHost, stream));
-                CUDA_CHECK(cudaStreamSynchronize(stream));
-                const int nbs = warp_size*sizeof(float) + (bias ? warp_size*sizeof(float) : 0);
-                switch (block_size_best) {
-#define MMVF_RB(B) case B: mul_mat_vec_f_switch_fusion<T, type_acc, ncols_dst, B, is_multi_token_id>(x, y, ids, fusion, dst, ncols/2, nchannels_y_fd, stride_row, stride_col_y/2, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, dim3(block_size_best,1,1), dim3(nrows, nchannels_dst, nsamples_or_ntokens), nbs, ids_stride, stream); break;
-                    MMVF_RB(64) MMVF_RB(96) MMVF_RB(128) MMVF_RB(160) MMVF_RB(192) MMVF_RB(224) MMVF_RB(256)
-#undef MMVF_RB
-                    default: break;
-                }
-                CUDA_CHECK(cudaMemcpyAsync(b.data(), dst, nrows*sizeof(float), cudaMemcpyDeviceToHost, stream));
-                CUDA_CHECK(cudaStreamSynchronize(stream));
-                int64_t bad = 0;
-                for (int64_t r = 0; r < nrows; ++r) { bad += memcmp(&a[r], &b[r], 4) != 0; }
-                static int64_t calls = 0, total_bad = 0; calls++; total_bad += bad;
-                if (calls % 50 == 1 || bad) fprintf(stderr, "TMP_MMVF_CHECK rows=%lld K=%lld B=%d bias=%d bad=%lld (calls %lld, total bad %lld)\n", (long long) nrows, (long long) ncols, (int) block_size_best, bias != nullptr, (long long) bad, (long long) calls, (long long) total_bad);
-                return;
             }
         }
     }
