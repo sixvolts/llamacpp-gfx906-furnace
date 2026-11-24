@@ -6658,6 +6658,23 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // a REPEAT that does not change the shape (the inkling2 mix() queries at one token) is a copy: the
+    // MUL_MAT that reads it reads its source instead
+    static const bool repeat_mm_off = getenv("GGML_CUDA_NO_REPEAT_MM_FUSION") != nullptr;
+    if (!repeat_mm_off && node->op == GGML_OP_REPEAT && ggml_are_same_shape(node, node->src[0]) &&
+            node->type == node->src[0]->type && ggml_is_contiguous(node) && ggml_is_contiguous(node->src[0]) &&
+            ggml_cuda_tensor_use_count(cgraph, node) == 1 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        const ggml_tensor * n[1];
+        const int last = ggml_cuda_collect_compute_nodes(cgraph, i + 1, 1, n);
+        if (last > 0 && n[0]->op == GGML_OP_MUL_MAT && n[0]->src[1] == node && n[0]->src[0] != node) {
+            ggml_tensor mm = *n[0];
+            mm.src[1] = node->src[0];
+            if (ggml_cuda_compute_forward(*cuda_ctx, &mm)) {
+                return last - i;
+            }
+        }
+    }
+
     static const bool ctl_prep_off = getenv("GGML_CUDA_NO_CTL_PREP_FUSION") != nullptr;
     if (!ctl_prep_off && (node->op == GGML_OP_CONT || node->op == GGML_OP_RMS_NORM)) {
         ggml_cuda_mix_prep_args args;
