@@ -4606,6 +4606,54 @@ struct test_mix_prep : public test_case {
     }
 };
 
+// inkling2 loop controller gate: CONCAT(RMS_NORM([CONT] cur), RMS_NORM(CONT(view of messages))) along dim 0
+struct test_ctl_prep : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const int     form; // 0: cur computed, 1: cur a CONT of a view, 2: the cur norm computed before other work
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CTL_PREP";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, n_tokens, form);
+    }
+
+    test_ctl_prep(int64_t n_embd = 2304, int64_t n_tokens = 1, int form = 0)
+        : n_embd(n_embd), n_tokens(n_tokens), form(form) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * msgs  = ggml_scale(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 4, n_tokens), 1.0f);
+        ggml_tensor * mixed = ggml_scale(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 3, n_tokens), 1.0f);
+        ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*n_embd, 64);
+
+        ggml_tensor * cur = form == 1 ? ggml_cont(ctx, ggml_view_2d(ctx, mixed, n_embd, n_tokens, mixed->nb[2], mixed->nb[1]))
+                                      : ggml_reshape_2d(ctx, ggml_scale(ctx, mixed, 2.0f), 3*n_embd, n_tokens);
+        if (form != 1) {
+            cur = ggml_cont(ctx, ggml_view_2d(ctx, cur, n_embd, n_tokens, cur->nb[1], 0));
+            cur = ggml_scale(ctx, cur, 1.0f);
+        }
+        ggml_tensor * ncur = ggml_rms_norm(ctx, cur, 1e-6f);
+        ggml_tensor * other = form == 2 ? ggml_scale(ctx, msgs, 0.5f) : nullptr;
+
+        ggml_tensor * msg  = ggml_cont(ctx, ggml_view_2d(ctx, msgs, n_embd, n_tokens, msgs->nb[2], 2*msgs->nb[1]));
+        ggml_tensor * gate = ggml_concat(ctx, ncur, ggml_rms_norm(ctx, msg, 1e-6f), 0);
+        gate = ggml_mul_mat(ctx, w, gate);
+
+        // the CONTs are read again, as by the controller mix
+        ggml_tensor * out = ggml_add(ctx, ggml_add(ctx, cur, msg), ggml_sum(ctx, gate));
+        if (other) {
+            out = ggml_add(ctx, out, ggml_sum(ctx, other));
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // inkling2 relative-position bias: SUB -> CONT(PERMUTE) -> GET_ROWS -> CONT(PERMUTE) -> [cast mask] -> ADD -> [cast]
 struct test_rel_bias : public test_case {
     const int64_t n_dist;
@@ -12934,6 +12982,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mix_prep(2304, nb, n_tok));
         }
         test_cases.emplace_back(new test_mix_prep(200, 2, n_tok)); // scalar norm path
+    }
+    for (int64_t n_tok : {1, 3, 40}) {
+        for (int form : {0, 1, 2}) {
+            test_cases.emplace_back(new test_ctl_prep(2304, n_tok, form));
+            test_cases.emplace_back(new test_ctl_prep(200, n_tok, form)); // scalar norm path
+        }
     }
     for (bool f16 : {true, false}) {
         for (int64_t n_tok : {1, 4, 33}) {

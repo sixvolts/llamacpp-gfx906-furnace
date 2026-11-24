@@ -6121,13 +6121,156 @@ static int ggml_cuda_match_mix_prep(const ggml_cgraph * cgraph, int i, ggml_cuda
         a.srcs.stride[s] = x->nb[2] / sizeof(float);
     }
     memcpy(&a.eps, norm->op_params, sizeof(float));
-    a.norm  = (ggml_tensor *) norm;
-    a.trans = (ggml_tensor *) cont;
+    a.norm    = (float *) norm->data;
+    a.trans   = (float *) cont->data;
+    a.ncols   = ncols;
+    a.nstates = nc + 1;
+    a.ntok    = ntok;
     // the path rms_norm_f32_dispatch would take for this input and output
     a.vec = ncols % 4 == 0 && ncols/4 <= 1024 && ((uintptr_t) norm->data % 16) == 0 && ggml_cuda_is_aligned(top, 16);
     if (ncols % 4 == 0 && ncols/4 > 1024 && ((uintptr_t) norm->data % 16) == 0 && ggml_cuda_is_aligned(top, 16)) {
         return -1; // vector path with several float4 per thread, not mirrored
     }
+    return last;
+}
+
+// the path rms_norm_f32_dispatch takes for a norm: true vector (one float4 per thread), false scalar, -1 another vector variant
+static int ggml_cuda_rms_norm_vec_path(const ggml_tensor * norm) {
+    const int64_t ncols = norm->ne[0];
+    const bool aligned = ncols % 4 == 0 && ((uintptr_t) norm->data % 16) == 0 && ggml_cuda_is_aligned(norm->src[0], 16);
+    if (!aligned) {
+        return 0;
+    }
+    return ncols/4 <= 1024 ? 1 : -1;
+}
+
+// inkling2 loop controller gate: CONCAT(RMS_NORM([CONT] a), RMS_NORM([CONT] b)) along dim 0, where the first
+// norm may also be computed earlier (then it is copied); returns the index of the CONCAT or -1
+static int ggml_cuda_match_ctl_prep(const ggml_cgraph * cgraph, int i, ggml_cuda_mix_prep_args & a) {
+    const ggml_tensor * n[5];
+    const ggml_tensor * conts[2] = { nullptr, nullptr };
+    const ggml_tensor * norms[2] = { nullptr, nullptr };
+    int nu   = 0;
+    int k    = i;
+    int last = -1;
+    // up to two units of [CONT] RMS_NORM, then the CONCAT
+    for (;;) {
+        const int idx = ggml_cuda_collect_compute_nodes(cgraph, k, 1, n);
+        if (idx < 0) {
+            return -1;
+        }
+        const ggml_tensor * t = n[0];
+        if (t->op == GGML_OP_CONCAT) {
+            last = idx;
+            break;
+        }
+        if (nu == 2) {
+            return -1;
+        }
+        const ggml_tensor * c = nullptr;
+        if (t->op == GGML_OP_CONT) {
+            c = t;
+            const int idx2 = ggml_cuda_collect_compute_nodes(cgraph, idx + 1, 1, n);
+            if (idx2 < 0) {
+                return -1;
+            }
+            t = n[0];
+            k = idx2 + 1;
+        } else {
+            k = idx + 1;
+        }
+        if (t->op != GGML_OP_RMS_NORM || (c && t->src[0] != c)) {
+            return -1;
+        }
+        conts[nu] = c;
+        norms[nu] = t;
+        nu++;
+    }
+    const ggml_tensor * cat = cgraph->nodes[last];
+    if (nu == 0 || ggml_get_op_params_i32(cat, 0) != 0 || cat->src[1] != norms[nu - 1] || (nu == 2 && cat->src[0] != norms[0])) {
+        return -1;
+    }
+    const ggml_tensor * first = cat->src[0]; // copied when nu == 1
+    const int64_t ncols = cat->src[1]->ne[0];
+    const int64_t ntok  = cat->src[1]->ne[1];
+    if (cat->type != GGML_TYPE_F32 || !ggml_is_contiguous(cat) || cat->ne[0] != 2*ncols || cat->ne[1] != ntok ||
+        cat->ne[2] != 1 || cat->ne[3] != 1 || first->type != GGML_TYPE_F32 || !ggml_are_same_shape(first, cat->src[1]) ||
+        !ggml_is_contiguous(first)) {
+        return -1;
+    }
+    float eps = 0.0f;
+    int   vec = -2;
+    for (int u = 0; u < nu; ++u) {
+        const ggml_tensor * r = norms[u];
+        const ggml_tensor * x = conts[u] ? conts[u]->src[0] : r->src[0];
+        if (r->type != GGML_TYPE_F32 || !ggml_is_contiguous(r) || r->ne[0] != ncols || r->ne[1] != ntok || r->ne[2] != 1 || r->ne[3] != 1 ||
+            x->type != GGML_TYPE_F32 || x->ne[0] != ncols || ggml_nrows(x) != ntok || x->nb[0] != sizeof(float) ||
+            (ntok > 1 && (x->ne[1] != ntok || x->nb[2] != x->nb[1]*x->ne[1] || x->nb[1] % sizeof(float) != 0))) {
+            return -1;
+        }
+        if (conts[u] && (conts[u]->type != GGML_TYPE_F32 || !ggml_is_contiguous(conts[u]) || !ggml_are_same_shape(conts[u], r))) {
+            return -1;
+        }
+        if (ggml_cuda_tensor_use_count(cgraph, r) != 1 || (r->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return -1;
+        }
+        float e;
+        memcpy(&e, r->op_params, sizeof(float));
+        const int v = ggml_cuda_rms_norm_vec_path(r);
+        if (v < 0 || (u > 0 && (e != eps || v != vec))) {
+            return -1;
+        }
+        eps = e;
+        vec = v;
+    }
+    // the outputs (the CONCAT and the fused CONTs) must not overlap what any block reads
+    auto overlap = [](const ggml_tensor * x, const ggml_tensor * y) {
+        const char * x0 = (const char *) x->data; const char * x1 = x0 + ggml_nbytes(x);
+        const char * y0 = (const char *) y->data; const char * y1 = y0 + ggml_nbytes(y);
+        return x0 < y1 && y0 < x1;
+    };
+    const ggml_tensor * ins[2];
+    int ni = 0;
+    a = {};
+    const int s0 = 2 - nu; // the first normalized state
+    if (nu == 1) {
+        a.srcs.ptr[0]    = (const float *) first->data;
+        a.srcs.stride[0] = ncols;
+        a.srcs.copy[0]   = true;
+        ins[ni++] = first;
+    }
+    for (int u = 0; u < nu; ++u) {
+        const ggml_tensor * x = conts[u] ? conts[u]->src[0] : norms[u]->src[0];
+        a.srcs.ptr[s0 + u]    = (const float *) x->data;
+        a.srcs.stride[s0 + u] = ntok > 1 ? x->nb[1] / sizeof(float) : ncols;
+        a.srcs.raw[s0 + u]    = conts[u] ? (float *) conts[u]->data : nullptr;
+        ins[ni++] = x;
+    }
+    for (int q = 0; q < ni; ++q) {
+        if (overlap(cat, ins[q])) {
+            return -1;
+        }
+        for (int u = 0; u < nu; ++u) {
+            if (conts[u] && overlap(conts[u], ins[q])) {
+                return -1;
+            }
+        }
+    }
+    if (nu == 2 && conts[0] && conts[1] && overlap(conts[0], conts[1])) {
+        return -1;
+    }
+    for (int u = 0; u < nu; ++u) {
+        if (conts[u] && overlap(conts[u], cat)) {
+            return -1;
+        }
+    }
+    a.norm    = (float *) cat->data;
+    a.trans   = nullptr;
+    a.ncols   = ncols;
+    a.nstates = 2;
+    a.ntok    = ntok;
+    a.eps     = eps;
+    a.vec     = vec == 1;
     return last;
 }
 
@@ -6446,6 +6589,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ggml_cuda_op_l2_clip(*cuda_ctx, args);
                 return n - 1;
             }
+        }
+    }
+
+    static const bool ctl_prep_off = getenv("GGML_CUDA_NO_CTL_PREP_FUSION") != nullptr;
+    if (!ctl_prep_off && (node->op == GGML_OP_CONT || node->op == GGML_OP_RMS_NORM)) {
+        ggml_cuda_mix_prep_args args;
+        const int last = ggml_cuda_match_ctl_prep(cgraph, i, args);
+        if (last > 0) {
+            ggml_cuda_op_mix_prep(*cuda_ctx, args);
+            return last - i;
         }
     }
 

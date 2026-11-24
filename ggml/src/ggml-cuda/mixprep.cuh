@@ -7,12 +7,19 @@
 struct ggml_cuda_mix_prep_srcs {
     const float * ptr[GGML_CUDA_MIX_PREP_MAX_STATES];
     int64_t       stride[GGML_CUDA_MIX_PREP_MAX_STATES]; // floats per token
+    float       * raw[GGML_CUDA_MIX_PREP_MAX_STATES];    // optional contiguous copy of the input (a fused CONT)
+    bool          copy[GGML_CUDA_MIX_PREP_MAX_STATES];   // already normalized: copied, not normalized
 };
 
+// n_states rows of n_cols per token, each normalized like RMS_NORM, written to [n_cols, n_states, n_tok]
+// (the CONCAT layout) and optionally transposed to [n_states, n_cols, n_tok]
 struct ggml_cuda_mix_prep_args {
-    ggml_cuda_mix_prep_srcs srcs = {};  // state j of the RMS_NORM input, in order
-    ggml_tensor * norm  = nullptr;      // RMS_NORM output, [n_embd, n_states, T]
-    ggml_tensor * trans = nullptr;      // CONT of its transpose, [n_states, n_embd, T]
+    ggml_cuda_mix_prep_srcs srcs = {};  // state j, in order
+    float * norm  = nullptr;
+    float * trans = nullptr;            // optional
+    int64_t ncols   = 0;
+    int64_t nstates = 0;
+    int64_t ntok    = 0;
     float eps = 0.0f;
     bool  vec = false;                  // the RMS_NORM would take the vectorized path
 };
