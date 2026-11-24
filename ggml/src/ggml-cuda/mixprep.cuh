@@ -44,5 +44,6 @@ struct ggml_cuda_mix_attn_args {
 };
 
 #define GGML_CUDA_MIX_ATTN_MAX_Q 8
+#define GGML_CUDA_MIX_ATTN_MAX_SMEM (48*1024) // the staged states, beside the static buffers
 
 void ggml_cuda_op_mix_attn(ggml_backend_cuda_context & ctx, const ggml_cuda_mix_attn_args & args);

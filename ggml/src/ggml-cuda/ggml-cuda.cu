@@ -6213,6 +6213,7 @@ static int ggml_cuda_match_mix_attn(const ggml_cgraph * cgraph, int last, const 
     memcpy(&sm_scale, (const float *) sm->op_params + 0, sizeof(float));
     memcpy(&max_bias, (const float *) sm->op_params + 1, sizeof(float));
     if (max_bias != 0.0f || nq > GGML_CUDA_MIX_ATTN_MAX_Q || S > GGML_CUDA_MIX_PREP_MAX_STATES || !mp.vec ||
+        S*E*(int64_t) sizeof(float) > GGML_CUDA_MIX_ATTN_MAX_SMEM ||
         q->type != GGML_TYPE_F32 || q->ne[0] != E || q->ne[1] != nq || q->ne[3] != 1 || (q->ne[2] != 1 && q->ne[2] != T) ||
         !ggml_is_contiguous(q) || (!rep && q->ne[2] != T) ||
         m1->ne[0] != S || m1->ne[2] != T || m1->ne[3] != 1 || m1->type != GGML_TYPE_F32 || !ggml_is_contiguous(m1) ||
