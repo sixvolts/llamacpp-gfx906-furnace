@@ -6755,9 +6755,29 @@ static int ggml_cuda_match_rel_bias(const ggml_cgraph * cgraph, int i, ggml_cuda
         const char * y0 = (const char *) y->data; const char * y1 = y0 + ggml_nbytes(y);
         return x0 < y1 && y0 < x1;
     };
+    // the overlap of a view is checked over its strided extent
+    auto extent_overlap = [](const ggml_tensor * x, const ggml_tensor * y) {
+        size_t ex = ggml_type_size(y->type);
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            ex += (y->ne[d] - 1)*y->nb[d];
+        }
+        const char * x0 = (const char *) x->data; const char * x1 = x0 + ggml_nbytes(x);
+        const char * y0 = (const char *) y->data; const char * y1 = y0 + ex;
+        return x0 < y1 && y0 < x1;
+    };
     a.via_scratch = false;
-    for (const ggml_tensor * in : { tbl, sink, pos, mask }) {
-        a.via_scratch = a.via_scratch || overlap(out, in);
+    const ggml_tensor * ins[4] = { tbl, sink, pos, mask };
+    size_t in_bytes = 0;
+    for (int q = 0; q < 4; ++q) {
+        a.in_scratch[q] = extent_overlap(out, ins[q]);
+        in_bytes += a.in_scratch[q] ? ggml_nbytes(ins[q]) : 0;
+    }
+    // stage the inputs when that moves less data than staging the output
+    if (in_bytes > ggml_nbytes(out)) {
+        a.via_scratch = true;
+        for (int q = 0; q < 4; ++q) {
+            a.in_scratch[q] = false;
+        }
     }
     a.table = tbl;
     a.sink  = sink;
@@ -6775,7 +6795,7 @@ static int ggml_cuda_match_rel_bias(const ggml_cgraph * cgraph, int i, ggml_cuda
             for (const ggml_tensor * in : { tbl, sink, pos, mask, (const ggml_tensor *) out }) {
                 clash = clash || overlap(fl, in);
             }
-            clash = clash || a.via_scratch;
+            clash = clash || a.via_scratch || a.in_scratch[0] || a.in_scratch[1] || a.in_scratch[2] || a.in_scratch[3];
             if (!clash) {
                 a.fill     = (float *) fl->data;
                 a.n_fill   = ggml_nelements(fl);

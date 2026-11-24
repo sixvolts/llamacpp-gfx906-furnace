@@ -13,6 +13,7 @@ struct ggml_cuda_rel_bias_args {
     int64_t             n_fill = 0;
     float               fill_val = 0.0f;
     bool                via_scratch = false; // dst overlaps an input: compute into scratch, then copy
+    bool                in_scratch[4] = { false, false, false, false }; // or copy these inputs (table, sink, pos, mask) first
 };
 
 void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_cuda_rel_bias_args & args);

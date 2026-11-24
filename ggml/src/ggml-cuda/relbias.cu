@@ -136,7 +136,29 @@ static void rel_bias_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_rel
     }
 }
 
-void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_cuda_rel_bias_args & a) {
+void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_cuda_rel_bias_args & a_in) {
+    // inputs that the output overlaps are read from a copy (cheaper than staging the much larger output)
+    ggml_cuda_rel_bias_args a = a_in;
+    ggml_cuda_pool_alloc<char> copies[4] = { ggml_cuda_pool_alloc<char>(ctx.pool()), ggml_cuda_pool_alloc<char>(ctx.pool()),
+                                             ggml_cuda_pool_alloc<char>(ctx.pool()), ggml_cuda_pool_alloc<char>(ctx.pool()) };
+    ggml_tensor tmp[4];
+    const ggml_tensor ** ins[4] = { &a.table, &a.sink, &a.pos, &a.mask };
+    for (int q = 0; q < 4; ++q) {
+        if (!a.in_scratch[q]) {
+            continue;
+        }
+        const ggml_tensor * t = *ins[q];
+        // a view's bytes run from its data pointer over its strided extent
+        size_t extent = ggml_type_size(t->type);
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            extent += (t->ne[d] - 1)*t->nb[d];
+        }
+        char * buf = copies[q].alloc(extent);
+        CUDA_CHECK(cudaMemcpyAsync(buf, t->data, extent, cudaMemcpyDeviceToDevice, ctx.stream()));
+        tmp[q] = *t;
+        tmp[q].data = buf;
+        *ins[q] = &tmp[q];
+    }
     const bool mask_f16 = a.mask->type == GGML_TYPE_F16;
     const bool dst_f16  = a.dst->type  == GGML_TYPE_F16;
     if (mask_f16 && dst_f16) {
