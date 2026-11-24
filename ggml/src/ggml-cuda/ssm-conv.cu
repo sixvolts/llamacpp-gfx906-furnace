@@ -2,6 +2,13 @@
 #include "ssm-conv.cuh"
 #include "unary.cuh"
 
+// the MUL by a tap and the ADD to the running sum round separately, as the separate kernels do
+static __device__ __forceinline__ float ssm_conv_add_tap(const float y, const float x, const float tap) {
+#pragma clang fp contract(off)
+    const float term = x * tap;
+    return y + term;
+}
+
 template <bool apply_silu, size_t split_d_inner, size_t d_conv, bool resid = false>
 static __global__ void ssm_conv_f32(const float * src0_ptr, const float * src1_ptr,
                                     const float * bias_ptr,
@@ -55,6 +62,15 @@ static __global__ void ssm_conv_f32(const float * src0_ptr, const float * src1_p
         sumf += b;
         float y = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
         if constexpr (resid) {
+            if (r.taps) {
+                const int     c     = bidy*split_d_inner + tid;
+                const int64_t token = (int64_t) bidx*n_t + i;
+                const float * tp    = r.taps + d_conv*(c/r.head_dim + r.n_heads*token);
+#pragma unroll
+                for (size_t lag = 0; lag < d_conv; lag++) {
+                    y = ssm_conv_add_tap(y, x_block[tid * stride_x + i + d_conv - 1 - lag], tp[lag]);
+                }
+            }
             // the ADD(res, conv) and SCALE that follow, as their kernels compute them
             const float s = r.res[(bidx*n_t + i)*r.res_stride + bidy*split_d_inner + tid] + y;
             y = r.scale * s + r.bias;
@@ -553,7 +569,8 @@ void ggml_cuda_conv_step_graph_optimize(ggml_cgraph * cgraph) {
     }
 }
 
-void ggml_cuda_op_ssm_conv_resid(ggml_backend_cuda_context & ctx, ggml_tensor * conv, const ggml_tensor * res, ggml_tensor * scale) {
+void ggml_cuda_op_ssm_conv_resid(ggml_backend_cuda_context & ctx, ggml_tensor * conv, const ggml_tensor * res, ggml_tensor * scale,
+        const float * taps, int n_heads) {
     const ggml_tensor * src0 = conv->src[0];
     const ggml_tensor * src1 = conv->src[1];
 
@@ -571,6 +588,9 @@ void ggml_cuda_op_ssm_conv_resid(ggml_backend_cuda_context & ctx, ggml_tensor * 
     r.res_stride = nr;
     r.scale      = ggml_get_op_params_f32(scale, 0);
     r.bias       = ggml_get_op_params_f32(scale, 1);
+    r.taps       = taps;
+    r.n_heads    = n_heads;
+    r.head_dim   = taps ? (int) (nr / n_heads) : 0;
 
     // the output is the SCALE node, contiguous [nr, n_t, n_s]
     ssm_conv_f32_cuda<false>((const float *) src0->data, (const float *) src1->data, nullptr, src0->nb[0], src0->nb[1], src0->nb[2],

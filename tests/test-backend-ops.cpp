@@ -4605,6 +4605,48 @@ struct test_mix_prep : public test_case {
     }
 };
 
+// inkling2 dynamic short convolution: SSM_CONV plus per-lag input-dependent taps per head, residual and scale
+struct test_dyn_conv : public test_case {
+    const int64_t n_ch;
+    const int64_t n_heads;
+    const int64_t d_conv;
+    const int64_t n_tokens;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DYN_CONV";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_ch, n_heads, d_conv, n_tokens);
+    }
+
+    test_dyn_conv(int64_t n_ch = 1024, int64_t n_heads = 8, int64_t d_conv = 4, int64_t n_tokens = 1)
+        : n_ch(n_ch), n_heads(n_heads), d_conv(d_conv), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x   = ggml_scale(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_conv - 1 + n_tokens, n_ch, 1), 1.0f);
+        ggml_tensor * w   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, n_ch);
+        ggml_tensor * cur = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_ch, n_tokens), 1.0f);
+        ggml_tensor * inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, n_tokens); // a leaf, as a node it would land inside the pattern
+        ggml_tensor * wp  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, d_conv*n_heads);
+
+        ggml_tensor * out = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, w), n_ch, n_tokens);
+        ggml_tensor * dynamic = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wp, inp), d_conv, n_heads, n_tokens);
+        for (int64_t lag = 0; lag < d_conv; ++lag) {
+            ggml_tensor * tap    = ggml_view_3d(ctx, dynamic, 1, n_heads, n_tokens, dynamic->nb[1], dynamic->nb[2], lag*dynamic->nb[0]);
+            ggml_tensor * window = ggml_view_3d(ctx, x, n_tokens, n_ch, 1, x->nb[1], x->nb[2], (d_conv - 1 - lag)*x->nb[0]);
+            window = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_transpose(ctx, window)), n_ch/n_heads, n_heads, n_tokens);
+            out = ggml_add(ctx, out, ggml_reshape_2d(ctx, ggml_mul(ctx, window, tap), n_ch, n_tokens));
+        }
+        out = ggml_scale(ctx, ggml_add(ctx, cur, out), 1.0f/sqrtf(2*d_conv + 1));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // short convolution input: CONCAT(past, x^T) along dim 0, and the CPY of its last columns to the recurrent state
 struct test_conv_store : public test_case {
     const int64_t n_ch;
@@ -13025,6 +13067,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mix_prep(2304, nb, n_tok));
         }
         test_cases.emplace_back(new test_mix_prep(200, 2, n_tok)); // scalar norm path
+    }
+    for (int64_t n_tok : {1, 3, 32, 40}) {
+        test_cases.emplace_back(new test_dyn_conv(1024, 8, 4, n_tok));
     }
     for (int64_t n_tok : {1, 2, 9}) {
         for (int64_t n_seqs : {1, 3}) {

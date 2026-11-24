@@ -6474,6 +6474,131 @@ static int ggml_cuda_match_conv_store(const ggml_cgraph * cgraph, int i, ggml_cu
     return last;
 }
 
+// inkling2 dynamic short convolution: SSM_CONV, then per lag CONT(TRANSPOSE(VIEW(x))) -> MUL(., tap view) -> ADD to the sum,
+// then ADD(res, .) -> SCALE. The taps MUL_MAT may sit in between (it then runs first, into scratch).
+// returns the index of the SCALE or -1
+struct ggml_cuda_dyn_conv_match {
+    const ggml_tensor * res  = nullptr;
+    ggml_tensor       * taps = nullptr; // the taps MUL_MAT
+    bool                taps_inside = false;
+    int                 n_heads = 0;
+};
+
+static int ggml_cuda_match_dyn_conv(const ggml_cgraph * cgraph, int i, ggml_cuda_dyn_conv_match & dm) {
+    const ggml_tensor * conv = cgraph->nodes[i];
+    const ggml_tensor * x    = conv->src[0];
+    const int64_t d_conv = conv->src[1]->ne[0];
+    const int64_t n_ch   = conv->ne[0];
+    const int64_t n_t    = conv->ne[1];
+    const int64_t n_s    = conv->ne[2];
+    const int64_t T      = n_t*n_s;
+    if (conv->op != GGML_OP_SSM_CONV || n_t > 32 || n_ch % 128 != 0 || d_conv > 8 ||
+        x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->nb[1] != x->ne[0]*sizeof(float)) {
+        return -1;
+    }
+    auto single = [&](const ggml_tensor * t) {
+        return ggml_cuda_tensor_use_count(cgraph, t) == 1 && !(t->flags & GGML_TENSOR_FLAG_OUTPUT);
+    };
+    auto through_reshape = [](const ggml_tensor * t, const ggml_tensor * of) {
+        return t == of || (t->op == GGML_OP_RESHAPE && t->src[0] == of);
+    };
+    int k = i + 1;
+    auto next = [&]() -> const ggml_tensor * {
+        const ggml_tensor * n[1];
+        const int idx = ggml_cuda_collect_compute_nodes(cgraph, k, 1, n);
+        if (idx < 0) {
+            return nullptr;
+        }
+        k = idx + 1;
+        return n[0];
+    };
+    const ggml_tensor * sum = conv;
+    ggml_tensor * mm = nullptr;
+    bool mm_inside = false;
+    const ggml_tensor * t = next();
+    for (int64_t lag = 0; lag < d_conv; ++lag) {
+        if (t && t->op == GGML_OP_MUL_MAT && !mm) {
+            mm = (ggml_tensor *) t;
+            mm_inside = true;
+            t = next();
+        }
+        // window = cont(transpose(view(x, n_t, n_ch, n_s, offset (d_conv - 1 - lag))))
+        if (!t || t->op != GGML_OP_CONT || t->src[0]->op != GGML_OP_TRANSPOSE || !single(t)) {
+            return -1;
+        }
+        const ggml_tensor * v = t->src[0]->src[0];
+        if (v->op != GGML_OP_VIEW || v->src[0] != x || v->view_offs != (size_t) (d_conv - 1 - lag)*sizeof(float) ||
+            v->ne[0] != n_t || v->ne[1] != n_ch || v->ne[2] != n_s || v->nb[1] != x->nb[1] || v->nb[2] != x->nb[2]) {
+            return -1;
+        }
+        const ggml_tensor * win = t;
+        t = next();
+        if (t && t->op == GGML_OP_MUL_MAT && !mm) {
+            mm = (ggml_tensor *) t;
+            mm_inside = true;
+            t = next();
+        }
+        // term = mul(reshape(window, hd, n_heads, T), view(taps, 1, n_heads, T, offset lag))
+        if (!t || t->op != GGML_OP_MUL || !single(t) || !through_reshape(t->src[0], win) || t->type != GGML_TYPE_F32) {
+            return -1;
+        }
+        const ggml_tensor * tap = t->src[1];
+        ggml_tensor * root = tap->view_src;
+        if (tap->op != GGML_OP_VIEW || !root || root->op != GGML_OP_MUL_MAT || (mm && root != mm) ||
+            tap->view_offs != (size_t) lag*sizeof(float) || tap->ne[0] != 1 || tap->ne[2] != T ||
+            tap->nb[1] != (size_t) d_conv*sizeof(float) || tap->nb[2] != (size_t) d_conv*tap->ne[1]*sizeof(float)) {
+            return -1;
+        }
+        if (!mm) {
+            mm = root; // computed before the conv
+        }
+        const ggml_tensor * term = t;
+        const int64_t n_heads = tap->ne[1];
+        if (t->src[0]->ne[0]*n_heads != n_ch || t->src[0]->ne[1] != n_heads || t->src[0]->ne[2] != T) {
+            return -1;
+        }
+        dm.n_heads = (int) n_heads;
+        t = next();
+        // sum = add(sum, reshape(term))
+        if (!t || t->op != GGML_OP_ADD || !through_reshape(t->src[0], sum) || !through_reshape(t->src[1], term) ||
+            t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || ggml_nelements(t) != n_ch*T || !single(sum)) {
+            return -1;
+        }
+        sum = t;
+        t = next();
+    }
+    // ADD(res, sum) -> SCALE without bias
+    if (!t || t->op != GGML_OP_ADD || !through_reshape(t->src[1], sum) || !single(sum) || !single(t)) {
+        return -1;
+    }
+    const ggml_tensor * add = t;
+    const ggml_tensor * r   = add->src[0];
+    t = next();
+    if (!t || t->op != GGML_OP_SCALE || t->src[0] != add || ggml_get_op_params_f32(t, 1) != 0.0f ||
+        r->type != GGML_TYPE_F32 || !ggml_is_contiguous(r) || ggml_nelements(r) != n_ch*T || !ggml_is_contiguous(t) ||
+        !ggml_are_same_shape(t, add)) {
+        return -1;
+    }
+    // the taps: [d_conv*n_heads, T] f32, only read here
+    if (mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm) || mm->ne[0] != d_conv*dm.n_heads || mm->ne[1] != T ||
+        (mm_inside && ggml_cuda_tensor_use_count(cgraph, mm) != 1)) {
+        return -1;
+    }
+    auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * a0 = (const char *) a->data; const char * a1 = a0 + ggml_nbytes(a);
+        const char * b0 = (const char *) b->data; const char * b1 = b0 + ggml_nbytes(b);
+        return a0 < b1 && b0 < a1;
+    };
+    // the output may alias the residual exactly; it must not touch the conv input, the weights or (outside) the taps
+    if ((overlap(t, r) && t->data != r->data) || overlap(t, x) || overlap(t, conv->src[1]) || (!mm_inside && overlap(t, mm))) {
+        return -1;
+    }
+    dm.res  = r;
+    dm.taps = mm;
+    dm.taps_inside = mm_inside;
+    return k - 1;
+}
+
 // inkling2 relative-position bias: SUB(table, sink) -> CONT(PERMUTE 1,0,2,3) -> GET_ROWS(., pos) ->
 // CONT(PERMUTE 2,0,1,3 of [n_head, n_kv, n_tq, n_stream]) -> [CPY(mask) to f32] -> ADD(., mask) -> [CPY to f16];
 // returns the index of the last fused node, or -1
@@ -6911,6 +7036,29 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             }
             ggml_cuda_op_mix_prep(*cuda_ctx, args);
             return last - i;
+        }
+    }
+
+    static const bool dyn_conv_off = getenv("GGML_CUDA_NO_DYN_CONV_FUSION") != nullptr;
+    if (!dyn_conv_off && node->op == GGML_OP_SSM_CONV) {
+        ggml_cuda_dyn_conv_match dm;
+        const int last = ggml_cuda_match_dyn_conv(cgraph, i, dm);
+        if (last > 0) {
+            const float * taps = (const float *) dm.taps->data;
+            ggml_cuda_pool_alloc<char> scratch(cuda_ctx->pool());
+            bool ok = true;
+            if (dm.taps_inside) {
+                // its own buffer may be reused by the fused nodes' output
+                scratch.alloc(ggml_nbytes(dm.taps));
+                ggml_tensor mm_tmp = *dm.taps;
+                mm_tmp.data = scratch.get();
+                ok = ggml_cuda_compute_forward(*cuda_ctx, &mm_tmp);
+                taps = (const float *) scratch.get();
+            }
+            if (ok) {
+                ggml_cuda_op_ssm_conv_resid(*cuda_ctx, node, dm.res, cgraph->nodes[last], taps, dm.n_heads);
+                return last - i;
+            }
         }
     }
 
