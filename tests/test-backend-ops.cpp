@@ -15611,6 +15611,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
 
 
+    // inkling2 full attention at depth: 8 kv heads x 3, 512 queries, sinks, shared or per-head (rel-pos) mask
+    for (int64_t kv : {8704, 16896}) {
+        for (int64_t mh : {1, 24}) {
+            for (auto perm : { std::array<int32_t, 4>{0, 1, 2, 3}, std::array<int32_t, 4>{0, 2, 1, 3} }) {
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, 512, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                    GGML_TYPE_F16, GGML_TYPE_F16, perm, true, false, 0, 0, mh));
+            }
+        }
+    }
+
     // gpt-oss-20b
     for (int bs : {1, 4, 8, 512}) {
         for (ggml_type type_a : {GGML_TYPE_MXFP4}) {
