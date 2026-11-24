@@ -39,6 +39,52 @@ static __global__ void rel_bias_f32(
     dst[i] = ggml_cuda_cast<T_dst>(b + m);
 }
 
+// 8 consecutive kv positions per thread (one 16-byte store of f16), same per-element math
+template <typename T_mask>
+static __global__ void rel_bias_x8_f32(
+        const char * __restrict__ table, const char * __restrict__ sink, const char * __restrict__ pos,
+        const char * __restrict__ mask, half * __restrict__ dst, const int64_t k8,
+        const uint3 ne0_8, const uint3 ne1, const uint3 ne2, const int n_tq,
+        const int64_t t_nb0, const int64_t t_nb1, const int64_t t_nb2,
+        const int64_t s_nb1, const int64_t s_nb2,
+        const int64_t p_nb1,
+        const int m_ne1, const int m_ne3, const int64_t m_nb1, const int64_t m_nb3,
+        float * __restrict__ fill, const int64_t n_fill, const float fill_val) {
+#pragma clang fp contract(off)
+    const int64_t i = (int64_t) blockDim.x*blockIdx.x + threadIdx.x;
+    if (i < n_fill) {
+        fill[i] = fill_val;
+    }
+    if (i >= k8) {
+        return;
+    }
+    const uint2 d0 = fast_div_modulo((uint32_t) i, ne0_8);  // kv/8
+    const uint2 d1 = fast_div_modulo(d0.x, ne1);            // tq
+    const uint2 d2 = fast_div_modulo(d1.x, ne2);            // h, s
+    const int kv0 = d0.y*8;
+    const int tq  = d1.y;
+    const int h   = d2.y;
+    const int s   = d2.x;
+    const int t   = s*n_tq + tq;
+
+    const int4    pa = *(const int4 *) (pos + kv0*sizeof(int32_t) + t*p_nb1);
+    const int4    pb = *(const int4 *) (pos + (kv0 + 4)*sizeof(int32_t) + t*p_nb1);
+    const int     pv[8] = { pa.x, pa.y, pa.z, pa.w, pb.x, pb.y, pb.z, pb.w };
+    const char  * tr = table + h*t_nb1 + t*t_nb2;
+    const float   sk = *(const float *) (sink + h*s_nb1 + t*s_nb2);
+    const T_mask * mr = (const T_mask *) (mask + (tq % m_ne1)*m_nb1 + (s % m_ne3)*m_nb3) + kv0;
+
+    __align__(16) half out[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const float tb = *(const float *) (tr + pv[e]*t_nb0);
+        const float m  = ggml_cuda_cast<float>(mr[e]);
+        const float b  = tb - sk;
+        out[e] = ggml_cuda_cast<half>(b + m);
+    }
+    *(int4 *) (dst + (int64_t) i*8) = *(const int4 *) out;
+}
+
 template <typename T_mask, typename T_dst>
 static void rel_bias_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_rel_bias_args & a) {
     const ggml_tensor * dst = a.dst;
@@ -50,6 +96,31 @@ static void rel_bias_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_rel
     }
     GGML_ASSERT(k <= UINT32_MAX && a.n_fill <= k);
     const int block = 256;
+    // the vector path: f16 output, rows of a multiple of 8, aligned pos rows and mask rows
+    if constexpr (std::is_same_v<T_dst, half>) {
+        const int64_t n0 = dst->ne[0];
+        const bool vec = n0 % 8 == 0 && a.pos->nb[0] == sizeof(int32_t) && a.pos->nb[1] % 16 == 0 && ((uintptr_t) a.pos->data % 16) == 0 &&
+            a.mask->nb[1] % 16 == 0 && a.mask->nb[3] % 16 == 0 && ((uintptr_t) a.mask->data % 16) == 0 && ((uintptr_t) out % 16) == 0 &&
+            (k/8) <= UINT32_MAX;
+        if (vec) {
+            const int64_t k8 = k/8;
+            const int64_t nthr = std::max<int64_t>(k8, a.n_fill);
+            rel_bias_x8_f32<T_mask><<<(nthr + block - 1)/block, block, 0, ctx.stream()>>>(
+                (const char *) a.table->data, (const char *) a.sink->data, (const char *) a.pos->data, (const char *) a.mask->data,
+                (half *) out, k8,
+                init_fastdiv_values(n0/8), init_fastdiv_values(dst->ne[1]), init_fastdiv_values(dst->ne[2]), (int) dst->ne[1],
+                a.table->nb[0], a.table->nb[1], a.table->nb[2],
+                a.sink->nb[1], a.sink->nb[2],
+                a.pos->nb[1],
+                (int) a.mask->ne[1], (int) a.mask->ne[3], a.mask->nb[1], a.mask->nb[3],
+                a.fill, a.n_fill, a.fill_val);
+            CUDA_CHECK(cudaGetLastError());
+            if (a.via_scratch) {
+                CUDA_CHECK(cudaMemcpyAsync(dst->data, out, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, ctx.stream()));
+            }
+            return;
+        }
+    }
     rel_bias_f32<T_mask, T_dst><<<(k + block - 1)/block, block, 0, ctx.stream()>>>(
         (const char *) a.table->data, (const char *) a.sink->data, (const char *) a.pos->data, (const char *) a.mask->data,
         (T_dst *) out, k,
