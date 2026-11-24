@@ -10,6 +10,8 @@ struct topk_moe_config {
     bool use_sigmoid;
     bool use_sqrt_softplus;
     bool with_norm;
+    bool with_norm_eps; // weights / (sum + eps), rounded like SUM_ROWS -> SCALE -> DIV
+    float norm_eps;
     bool delayed_softmax;
     int  n_groups;
     int  n_group_used;
@@ -340,6 +342,15 @@ __global__ void topk_moe_cuda(const float *         logits,
         }
     }
 
+    if (config.with_norm_eps) {
+        // lane k holds the k-th weight (n_expert_used <= WARP_SIZE): the WARP_SIZE-wide butterfly is the sum of
+        // reduce_row_f32, whose other lanes and warps only add zeros
+        float v = threadIdx.x < (unsigned) n_expert_used ? output_weights[0] : 0.0f;
+        v = warp_reduce_sum<WARP_SIZE>(v);
+        const float sum = v + config.norm_eps;
+        output_weights[0] = output_weights[0] / sum;
+    }
+
     if (config.with_norm) {
         wt_sum              = warp_reduce_sum<warp_size>(wt_sum);
         wt_sum              = max(wt_sum, clamp_val);
@@ -611,10 +622,11 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
 
     const int n_expert_used = weights->ne[1];
 
-    const bool with_norm = clamp != nullptr;
+    const bool with_norm_eps = clamp != nullptr && args.norm_eps;
+    const bool with_norm     = clamp != nullptr && !args.norm_eps;
 
     float clamp_val = -INFINITY;
-    if (clamp) {
+    if (with_norm) {
         clamp_val = ggml_get_op_params_f32(clamp, 0);
     }
 
@@ -622,6 +634,8 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     config.use_sigmoid       = args.sigmoid;
     config.use_sqrt_softplus = args.sqrt_softplus;
     config.with_norm         = with_norm;
+    config.with_norm_eps     = with_norm_eps;
+    config.norm_eps          = with_norm_eps ? ggml_get_op_params_f32(clamp, 1) : 0.0f;
     config.delayed_softmax   = args.delayed_softmax;
     config.n_groups          = args.n_groups;
     config.n_group_used      = args.n_group_used;

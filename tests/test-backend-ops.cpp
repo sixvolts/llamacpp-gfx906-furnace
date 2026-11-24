@@ -15004,6 +15004,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // sigmoid scoring with the sum biased by eps (inkling2: 128 experts, top-8)
+    for (int64_t n_rows : {1, 4, 33}) {
+        for (bool bias_probs : {false, true}) {
+            test_cases.emplace_back(new test_topk_moe({128, n_rows, 1, 1}, 8, true, bias_probs, GATING_FUNC_SIGMOID, 2.5f, 1, true));
+        }
+    }
+
     // sigmoid scoring always ranks a selection bias (GLM, DeepSeek-V2/V3.2)
     for (float scale_w : {0.0f, 2.0f}) {
         test_cases.emplace_back(new test_topk_moe({8, 22, 1, 1}, 4, true, true, GATING_FUNC_SIGMOID, scale_w, 1, true));
