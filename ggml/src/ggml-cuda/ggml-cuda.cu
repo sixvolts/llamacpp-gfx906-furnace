@@ -4559,6 +4559,11 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
         return false;
     }
 
+    // multi-section rows mirror the vectorized norm with one float4 per thread only
+    if ((mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE) && rms_norm->ne[0] % 4 == 0 && rms_norm->ne[0]/4 > 1024) {
+        return false;
+    }
+
     // ggml_rope_set_offset is not yet supported in the fused kernel
     const int n_offs = ((const int32_t *) rope->op_params)[15];
     if (n_offs != 0) {
@@ -5837,7 +5842,7 @@ static int ggml_cuda_match_l2_clip(const ggml_cgraph * cgraph, int i, ggml_cuda_
             return 0;
         }
     }
-    if (!ggml_are_same_shape(x, y) || !ggml_are_same_shape(x, out)) {
+    if (!ggml_are_same_shape(x, y) || !ggml_are_same_shape(x, out) || out->ne[3] != 1) {
         return 0;
     }
     // a scaled y is elided, so only SQR and the final MUL may read it
@@ -6018,6 +6023,10 @@ static int ggml_cuda_match_ssm_conv_resid(const ggml_cgraph * cgraph, int i, con
     const ggml_tensor * add  = n[1];
     const ggml_tensor * scl  = n[2];
     if (conv->op != GGML_OP_SSM_CONV || add->op != GGML_OP_ADD || scl->op != GGML_OP_SCALE || scl->src[0] != add) {
+        return -1;
+    }
+    // scale*s + bias rounds like scale_f32 whether or not it is contracted only without a bias
+    if (ggml_get_op_params_f32(scl, 1) != 0.0f) {
         return -1;
     }
     // the conv output reaches the ADD directly or through one reshape

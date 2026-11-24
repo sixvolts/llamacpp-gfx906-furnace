@@ -2,6 +2,16 @@
 
 // fused row L2-norm clip: MUL(scale) -> SQR -> SUM_ROWS -> SQRT -> SCALE -> FILL/DIV -> CLAMP -> MUL [-> MUL(tau)]
 // bit-identical to the separate ops: no contraction (each op rounds on its own) and the row sum follows reduce_row_f32
+// nvcc ignores the clang pragma, so CUDA keeps the square out of the sum with the _rn intrinsics (on HIP they
+// are header functions that may still be contracted once inlined, so HIP uses plain operators under the pragma)
+#ifdef GGML_USE_HIP
+#define L2_MUL(a, b) ((a) * (b))
+#define L2_ADD(a, b) ((a) + (b))
+#else
+#define L2_MUL(a, b) __fmul_rn(a, b)
+#define L2_ADD(a, b) __fadd_rn(a, b)
+#endif
+
 template <bool has_scale, bool has_tau>
 static __global__ void l2_clip_f32(
         const float * __restrict__ x, const float * __restrict__ s, const float * __restrict__ tau, float * __restrict__ dst,
@@ -36,14 +46,14 @@ static __global__ void l2_clip_f32(
         for (int j = 0; j < num_unroll; ++j) {
             if (i < ncols) {
                 const float y = load_y(i);
-                temp[j] = y * y;
+                temp[j] = L2_MUL(y, y);
             } else {
                 temp[j] = 0;
             }
             i += blockDim.x;
         }
         for (int j = 0; j < num_unroll; ++j) {
-            sum_temp[j] += temp[j];
+            sum_temp[j] = L2_ADD(sum_temp[j], temp[j]);
         }
     }
     for (int j = 0; j < num_unroll; ++j) {
