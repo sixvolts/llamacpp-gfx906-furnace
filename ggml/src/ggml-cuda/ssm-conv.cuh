@@ -14,3 +14,13 @@ bool ggml_cuda_fusion_off_at(const ggml_tensor * node);
 
 // graph_optimize: move the conv step's SSM_CONV -> SILU behind its CONCAT so the step fusion covers them
 void ggml_cuda_conv_step_graph_optimize(ggml_cgraph * cgraph);
+
+// epilogue of the fused SSM_CONV -> ADD(res, .) -> SCALE
+struct ggml_cuda_ssm_conv_resid {
+    const float * res        = nullptr;
+    int64_t       res_stride = 0; // floats per token
+    float         scale      = 1.0f;
+    float         bias       = 0.0f;
+};
+
+void ggml_cuda_op_ssm_conv_resid(ggml_backend_cuda_context & ctx, ggml_tensor * conv, const ggml_tensor * res, ggml_tensor * scale);

@@ -6003,6 +6003,51 @@ static int ggml_cuda_match_loop_ctl(const ggml_cgraph * cgraph, int i, ggml_cuda
     return last;
 }
 
+
+// SSM_CONV -> [RESHAPE] -> ADD(res, conv) -> SCALE (the inkling2 short convolutions); returns the index of the SCALE or -1
+static int ggml_cuda_match_ssm_conv_resid(const ggml_cgraph * cgraph, int i, const ggml_tensor ** res) {
+    const ggml_tensor * n[3];
+    const int last = ggml_cuda_collect_compute_nodes(cgraph, i, 3, n);
+    if (last < 0) {
+        return -1;
+    }
+    const ggml_tensor * conv = n[0];
+    const ggml_tensor * add  = n[1];
+    const ggml_tensor * scl  = n[2];
+    if (conv->op != GGML_OP_SSM_CONV || add->op != GGML_OP_ADD || scl->op != GGML_OP_SCALE || scl->src[0] != add) {
+        return -1;
+    }
+    // the conv output reaches the ADD directly or through one reshape
+    const ggml_tensor * cv = add->src[1];
+    if (cv != conv && !(cv->op == GGML_OP_RESHAPE && cv->src[0] == conv && ggml_cuda_tensor_use_count(cgraph, cv) == 1)) {
+        return -1;
+    }
+    const ggml_tensor * r = add->src[0];
+    if (conv->ne[1] > 32 || conv->src[0]->ne[1] % 128 != 0 ||
+        r->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 || scl->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(conv) || !ggml_is_contiguous(r) || !ggml_is_contiguous(add) || !ggml_is_contiguous(scl) ||
+        !ggml_are_same_shape(r, add) || ggml_nelements(conv) != ggml_nelements(add)) {
+        return -1;
+    }
+    for (const ggml_tensor * t : { conv, add }) {
+        if (ggml_cuda_tensor_use_count(cgraph, t) != 1 || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return -1;
+        }
+    }
+    // each thread reads its residual value before it writes the same element, so the output may
+    // alias the residual exactly; it must not touch the conv input
+    auto overlap = [](const ggml_tensor * x, const ggml_tensor * y) {
+        const char * x0 = (const char *) x->data; const char * x1 = x0 + ggml_nbytes(x);
+        const char * y0 = (const char *) y->data; const char * y1 = y0 + ggml_nbytes(y);
+        return x0 < y1 && y0 < x1;
+    };
+    if ((overlap(scl, r) && scl->data != r->data) || overlap(scl, conv->src[0]) || overlap(scl, conv->src[1])) {
+        return -1;
+    }
+    *res = r;
+    return last;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     ggml_tensor * node = cgraph->nodes[i];
@@ -6203,6 +6248,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ggml_cuda_op_l2_clip(*cuda_ctx, args);
                 return n - 1;
             }
+        }
+    }
+
+    static const bool ssm_conv_resid_off = getenv("GGML_CUDA_NO_SSM_CONV_RESID_FUSION") != nullptr;
+    if (!ssm_conv_resid_off && node->op == GGML_OP_SSM_CONV) {
+        const ggml_tensor * res = nullptr;
+        const int last = ggml_cuda_match_ssm_conv_resid(cgraph, i, &res);
+        if (last > 0) {
+            ggml_cuda_op_ssm_conv_resid(*cuda_ctx, node, res, cgraph->nodes[last]);
+            return last - i;
         }
     }
 

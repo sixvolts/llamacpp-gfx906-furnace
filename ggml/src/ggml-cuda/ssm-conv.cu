@@ -2,12 +2,12 @@
 #include "ssm-conv.cuh"
 #include "unary.cuh"
 
-template <bool apply_silu, size_t split_d_inner, size_t d_conv>
+template <bool apply_silu, size_t split_d_inner, size_t d_conv, bool resid = false>
 static __global__ void ssm_conv_f32(const float * src0_ptr, const float * src1_ptr,
                                     const float * bias_ptr,
                                     const int src0_nb0, const int src0_nb1, const int src0_nb2, const int src1_nb1,
                                     float * dst_ptr, const int dst_nb0, const int dst_nb1, const int dst_nb2,
-                                    const int64_t n_t) {
+                                    const int64_t n_t, const ggml_cuda_ssm_conv_resid r = {}) {
     ggml_cuda_pdl_lc();
     const float * GGML_CUDA_RESTRICT src0 = src0_ptr;
     const float * GGML_CUDA_RESTRICT src1 = src1_ptr;
@@ -53,7 +53,13 @@ static __global__ void ssm_conv_f32(const float * src0_ptr, const float * src1_p
             sumf += x[(i + j) % d_conv] * w[j];
         }
         sumf += b;
-        y_block[i * stride_y + tid] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+        float y = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+        if constexpr (resid) {
+            // the ADD(res, conv) and SCALE that follow, as their kernels compute them
+            const float s = r.res[(bidx*n_t + i)*r.res_stride + bidy*split_d_inner + tid] + y;
+            y = r.scale * s + r.bias;
+        }
+        y_block[i * stride_y + tid] = y;
     }
 }
 
@@ -127,17 +133,22 @@ template <bool apply_silu>
 static void ssm_conv_f32_cuda(const float * src0, const float * src1, const float * bias, const int src0_nb0, const int src0_nb1,
                               const int src0_nb2, const int src1_nb1, float * dst, const int dst_nb0, const int dst_nb1,
                               const int dst_nb2, const int64_t nc, const int64_t nr, const int64_t n_t,
-                              const int64_t n_s, cudaStream_t stream) {
+                              const int64_t n_s, cudaStream_t stream, const ggml_cuda_ssm_conv_resid * resid = nullptr) {
     const int threads = 128;
     GGML_ASSERT(nr % threads == 0);
 
     auto launch_kernel = [&](auto NC) {
         constexpr int kNC = decltype(NC)::value;
-        if (n_t <= 32) {
+        if (resid) {
+            GGML_ASSERT(n_t <= 32);
+            const dim3 blocks(n_s, (nr + threads - 1) / threads, 1);
+            ssm_conv_f32<apply_silu, threads, kNC, true><<<blocks, threads, 0, stream>>>(src0, src1, bias, src0_nb0, src0_nb1,
+                src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t, *resid);
+        } else if (n_t <= 32) {
             const dim3 blocks(n_s, (nr + threads - 1) / threads, 1);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, stream);
             ggml_cuda_kernel_launch(ssm_conv_f32<apply_silu, threads, kNC>, launch_params, src0, src1, bias, src0_nb0, src0_nb1,
-                                                                        src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t);
+                                                                        src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t, ggml_cuda_ssm_conv_resid{});
         } else {
             const int64_t split_n_t = 32;
             dim3          blocks(n_s, (nr + threads - 1) / threads, (n_t + split_n_t - 1) / split_n_t);
@@ -540,4 +551,28 @@ void ggml_cuda_conv_step_graph_optimize(ggml_cgraph * cgraph) {
         cgraph->nodes[last + 2] = silu;
         i = last + 2;
     }
+}
+
+void ggml_cuda_op_ssm_conv_resid(ggml_backend_cuda_context & ctx, ggml_tensor * conv, const ggml_tensor * res, ggml_tensor * scale) {
+    const ggml_tensor * src0 = conv->src[0];
+    const ggml_tensor * src1 = conv->src[1];
+
+    const int64_t nc  = src1->ne[0];
+    const int64_t nr  = src0->ne[1];
+    const int64_t n_t = conv->ne[1];
+    const int64_t n_s = conv->ne[2];
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(src0->nb[0] == sizeof(float) && src1->nb[0] == sizeof(float) && src0->nb[1] == src0->ne[0] * sizeof(float));
+    GGML_ASSERT(ggml_is_contiguous(res) && ggml_is_contiguous(scale) && ggml_nelements(res) == nr*n_t*n_s);
+
+    ggml_cuda_ssm_conv_resid r;
+    r.res        = (const float *) res->data;
+    r.res_stride = nr;
+    r.scale      = ggml_get_op_params_f32(scale, 0);
+    r.bias       = ggml_get_op_params_f32(scale, 1);
+
+    // the output is the SCALE node, contiguous [nr, n_t, n_s]
+    ssm_conv_f32_cuda<false>((const float *) src0->data, (const float *) src1->data, nullptr, src0->nb[0], src0->nb[1], src0->nb[2],
+        src1->nb[1], (float *) scale->data, sizeof(float), nr*sizeof(float), nr*n_t*sizeof(float), nc, nr, n_t, n_s, ctx.stream(), &r);
 }

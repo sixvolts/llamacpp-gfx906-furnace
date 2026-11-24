@@ -4531,6 +4531,40 @@ struct test_loop_ctl : public test_case {
     }
 };
 
+// SSM_CONV -> ADD(res, .) -> SCALE, the inkling2 short convolution with its residual
+struct test_ssm_conv_resid : public test_case {
+    const int64_t n_ch;
+    const int64_t d_conv;
+    const int64_t n_tokens;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SSM_CONV_RESID";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_ch, d_conv, n_tokens);
+    }
+
+    test_ssm_conv_resid(int64_t n_ch = 1024, int64_t d_conv = 4, int64_t n_tokens = 1)
+        : n_ch(n_ch), d_conv(d_conv), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_conv - 1 + n_tokens, n_ch, 1);
+        ggml_tensor * w   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, n_ch);
+        ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_ch, n_tokens);
+        x   = ggml_scale(ctx, x, 1.0f);
+        res = ggml_scale(ctx, res, 1.0f);
+
+        ggml_tensor * out = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, w), n_ch, n_tokens);
+        out = ggml_scale(ctx, ggml_add(ctx, res, out), 1.0f/sqrtf(2*d_conv + 1));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_rms_norm_mul_add : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
@@ -12785,6 +12819,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n_tok : {1, 4, 33}) {
         test_cases.emplace_back(new test_loop_ctl(2304, 64, n_tok));
         test_cases.emplace_back(new test_loop_ctl(256, 16, n_tok));
+    }
+    for (int64_t n_tok : {1, 4, 8, 32, 33}) {
+        test_cases.emplace_back(new test_ssm_conv_resid(1024, 4, n_tok));
+        test_cases.emplace_back(new test_ssm_conv_resid(2304, 4, n_tok));
     }
     for (uint32_t n : {1, 511, 1025, 8192, 33*512}) {
         for (bool multi_add : {false, true}) {
