@@ -6807,6 +6807,40 @@ static int ggml_cuda_match_rel_bias(const ggml_cgraph * cgraph, int i, ggml_cuda
     return last;
 }
 
+// REPEAT of a per-expert scale and the GET_ROWS of it by the expert ids, read only by the MoE weighted reduction
+// that follows: the reduction gathers scale[ids] itself. scale and ids are set on a match.
+static bool ggml_cuda_match_moe_scale_gather(const ggml_cgraph * cgraph, const int i, ggml_cuda_moe_weighted_reduction_match & match,
+        const ggml_tensor *& scale, const ggml_tensor *& ids) {
+    if (i + 2 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * rep = cgraph->nodes[i];
+    const ggml_tensor * gr  = cgraph->nodes[i + 1];
+    if (rep->op != GGML_OP_REPEAT || gr->op != GGML_OP_GET_ROWS || gr->src[0] != rep) {
+        return false;
+    }
+    const ggml_tensor * src = rep->src[0];
+    const ggml_tensor * idx = gr->src[1];
+    if (src->type != GGML_TYPE_F32 || rep->type != GGML_TYPE_F32 || gr->type != GGML_TYPE_F32 || idx->type != GGML_TYPE_I32 ||
+            !ggml_is_contiguous(src) || !ggml_is_contiguous(gr) || idx->nb[0] != sizeof(int32_t) ||
+            src->ne[0] != 1 || src->ne[2] != 1 || src->ne[3] != 1 ||
+            rep->ne[0] != 1 || rep->ne[1] != src->ne[1] || rep->ne[3] != 1 ||
+            idx->ne[1] != rep->ne[2] || idx->ne[2] != 1 || idx->ne[3] != 1 ||
+            gr->ne[0] != 1 || gr->ne[1] != idx->ne[0] || gr->ne[2] != idx->ne[1] || gr->ne[3] != 1) {
+        return false;
+    }
+    if (ggml_cuda_tensor_use_count(cgraph, rep) != 1 || ggml_cuda_tensor_use_count(cgraph, gr) != 1 ||
+            (rep->flags & GGML_TENSOR_FLAG_OUTPUT) || (gr->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    if (!ggml_cuda_match_moe_weighted_reduction(cgraph, i + 2, match) || match.expert_scale != gr) {
+        return false;
+    }
+    scale = src;
+    ids   = idx;
+    return true;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     ggml_tensor * node = cgraph->nodes[i];
@@ -7058,6 +7092,21 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             int out_idx = i + n - 1;
             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, &out_idx, 1)) {
                 ggml_cuda_op_l2_clip(*cuda_ctx, args);
+                return n - 1;
+            }
+        }
+    }
+
+    static const bool moe_scale_gather_off = getenv("GGML_CUDA_NO_MOE_SCALE_GATHER_FUSION") != nullptr;
+    if (!moe_scale_gather_off && node->op == GGML_OP_REPEAT) {
+        ggml_cuda_moe_weighted_reduction_match match;
+        const ggml_tensor * scale = nullptr;
+        const ggml_tensor * ids   = nullptr;
+        if (ggml_cuda_match_moe_scale_gather(cgraph, i, match, scale, ids)) {
+            const int n = 2 + match.node_count;
+            const int output_idx = i + n - 1;
+            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, &output_idx, 1)) {
+                ggml_cuda_op_moe_weighted_reduction(*cuda_ctx, match.experts, scale, match.weights, match.dst, ids);
                 return n - 1;
             }
         }
@@ -8813,6 +8862,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 if (match.expert_scale != nullptr) {
                     params->add_alloc_dep(
                         params->user_data, const_cast<ggml_tensor *>(match.expert_scale), match.dst);
+                    // the reduction may read the ids of an elided GET_ROWS of the scales (ggml_cuda_match_moe_scale_gather)
+                    if (match.expert_scale->op == GGML_OP_GET_ROWS) {
+                        params->add_alloc_dep(params->user_data, match.expert_scale->src[1], match.dst);
+                    }
                 }
                 i += match.node_count - 1;
             }
