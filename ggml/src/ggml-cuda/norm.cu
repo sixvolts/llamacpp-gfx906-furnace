@@ -990,8 +990,10 @@ void ggml_cuda_op_rms_norm_scale_fused(ggml_backend_cuda_context & ctx, ggml_ten
     rms_norm_f32_cuda<true>(src0, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream, scale);
 }
 
-void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor) {
-    const ggml_tensor * rms_norm_src = (ggml_tensor *) dst->src[0];
+void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor, const ggml_tensor * x) {
+    // x: the strided view an elided CONT would have copied (same shape as the norm's input), or nullptr
+    const ggml_tensor * rms_norm_src = x ? x : dst->src[0];
+    GGML_ASSERT(!x || ggml_are_same_shape(x, dst->src[0]));
     float eps = 0.0f;
 
     memcpy(&eps, dst->op_params, sizeof(float));

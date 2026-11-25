@@ -6841,6 +6841,26 @@ static bool ggml_cuda_match_moe_scale_gather(const ggml_cgraph * cgraph, const i
     return true;
 }
 
+// CONT(strided F32 view) -> RMS_NORM -> MUL, the CONT read only by the norm, the norm taking the same vector-path
+// decision on the view as on the CONT. Structural except for the alignment, which is the same for every batch size.
+static bool ggml_cuda_match_cont_rms_norm_mul(const ggml_cgraph * cgraph, const int i) {
+    static const bool off = getenv("GGML_CUDA_NO_CONT_RMS_NORM_FUSION") != nullptr;
+    if (off || ggml_cuda_fusion_disabled() || i + 2 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * cont = cgraph->nodes[i];
+    const ggml_tensor * rms  = cgraph->nodes[i + 1];
+    if (cont->op != GGML_OP_CONT || rms->op != GGML_OP_RMS_NORM || rms->src[0] != cont ||
+            !ggml_cuda_can_fuse(cgraph, i + 1, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
+        return false;
+    }
+    const ggml_tensor * x = cont->src[0];
+    return cont->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) &&
+        ggml_are_same_shape(x, cont) && ggml_is_contiguous(cont) &&
+        ggml_cuda_tensor_use_count(cgraph, cont) == 1 && !(cont->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+        ggml_cuda_is_aligned(x, 16) == ggml_cuda_is_aligned(cont, 16);
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     ggml_tensor * node = cgraph->nodes[i];
@@ -8147,6 +8167,19 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 1;
     }
 
+    // CONT of a strided view read only by RMS_NORM+MUL: the norm reads the view (see ggml_cuda_match_cont_rms_norm_mul)
+    if (ggml_cuda_match_cont_rms_norm_mul(cgraph, i)) {
+        ggml_tensor * rms = cgraph->nodes[i + 1];
+        ggml_tensor * mul = cgraph->nodes[i + 2];
+        const ggml_tensor * x = node->src[0];
+        const char * x0 = (const char *) x->data; const char * x1 = x0 + ggml_nbytes(x);
+        const char * d0 = (const char *) mul->data; const char * d1 = d0 + ggml_nbytes(mul);
+        if (!(x0 < d1 && d0 < x1)) {
+            ggml_cuda_op_rms_norm_fused(*cuda_ctx, rms, mul, x);
+            return 2;
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
         ggml_cuda_op_rms_norm_fused_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
@@ -8918,6 +8951,13 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     i += 10;
                     continue;
                 }
+            }
+
+            // keep the view an elided CONT reads alive until the RMS_NORM+MUL output is written
+            if (ggml_cuda_match_cont_rms_norm_mul(cgraph, i)) {
+                params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[0], cgraph->nodes[i + 2]);
+                i += 2;
+                continue;
             }
 
             ggml_cuda_moe_weighted_reduction_match match;
