@@ -8970,6 +8970,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     // the reduction may read the ids of an elided GET_ROWS of the scales (ggml_cuda_match_moe_scale_gather)
                     if (match.expert_scale->op == GGML_OP_GET_ROWS) {
                         params->add_alloc_dep(params->user_data, match.expert_scale->src[1], match.dst);
+                        // and the scales under its REPEAT, when they are computed (weights are never reused)
+                        const ggml_tensor * rep = match.expert_scale->src[0];
+                        if (rep->op == GGML_OP_REPEAT && rep->src[0]->data == nullptr) {
+                            params->add_alloc_dep(params->user_data, rep->src[0], match.dst);
+                        }
                     }
                 }
                 i += match.node_count - 1;
