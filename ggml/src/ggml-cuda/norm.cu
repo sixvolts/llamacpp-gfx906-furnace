@@ -196,7 +196,7 @@ static __global__ void rms_norm_f32(const T *     x,
                     const int i = tid + k*block_size;
                     if (i < ncols4) {
                         xs[k] = rms_norm_load4(xc, i);
-                        tmp += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
+                        tmp += rms_norm_sumsq4(xs[k]);
                     }
                 }
                 tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);

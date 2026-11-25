@@ -1,5 +1,10 @@
 #include "common.cuh"
 
+// the sum of squares of the vectorized RMS_NORM, shared so fused kernels contract it the same way
+static __device__ __forceinline__ float rms_norm_sumsq4(const float4 v) {
+    return v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+}
+
 void ggml_cuda_op_norm(ggml_backend_cuda_context & ctx,
                        ggml_tensor *               dst,
                        ggml_tensor *               mul = nullptr,

@@ -1,5 +1,6 @@
 #include "set-rows.cuh"
 #include "cpy-utils.cuh"
+#include "norm.cuh"
 
 typedef void (*set_rows_kernel_t)(const char * src, char * dst);
 
@@ -448,7 +449,7 @@ static __global__ void k_set_rows_kv_rms(const ggml_cuda_set_rows_kv_rms_args a)
     float tmp = 0.0f;
     if (tid < n4) {
         xs = ((const float4 *) (a.v + t*a.v_s2 + h*a.v_s1))[tid];
-        tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+        tmp += rms_norm_sumsq4(xs);
     }
     tmp = block_reduce<block_reduce_method::SUM, 32>(tmp, s_sum);
     const float scale = rsqrtf(tmp / a.d + a.eps);
