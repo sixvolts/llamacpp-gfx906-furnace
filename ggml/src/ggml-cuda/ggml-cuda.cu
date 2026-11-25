@@ -8222,6 +8222,71 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 2;
     }
 
+    // RMS_NORM(V) and the f16 SET_ROWS of K and of the normed V into the caches (non-transposed V), one launch
+    static const bool kv_rms_off = getenv("GGML_CUDA_NO_SET_ROWS_KV_RMS_FUSION") != nullptr;
+    if (!kv_rms_off && node->op == GGML_OP_RMS_NORM) {
+        const ggml_tensor * n[2];
+        const int last = ggml_cuda_collect_compute_nodes(cgraph, i + 1, 2, n);
+        if (last > 0 && n[0]->op == GGML_OP_SET_ROWS && n[1]->op == GGML_OP_SET_ROWS) {
+            const ggml_tensor * x = node->src[0];
+            const bool v_first = n[0]->src[0]->view_src == node || n[0]->src[0] == node;
+            const ggml_tensor * sv = v_first ? n[0] : n[1];
+            const ggml_tensor * sk = v_first ? n[1] : n[0];
+            const ggml_tensor * vv = sv->src[0];
+            const ggml_tensor * kv = sk->src[0];
+            const int64_t d  = node->ne[0];
+            const int64_t nh = node->ne[1];
+            const int64_t nt = node->ne[2];
+            float eps;
+            memcpy(&eps, node->op_params, sizeof(float));
+            // the vector path with a 32-thread block, as ggml_cuda_op_rms_norm would launch it
+            const bool vec = d % 4 == 0 && d/4 <= 32 && ((uintptr_t) node->data % 16) == 0 && ggml_cuda_is_aligned(x, 16);
+            const auto overlap = [](const ggml_tensor * p, const ggml_tensor * q) {
+                const char * p0 = (const char *) p->data; const char * p1 = p0 + ggml_nbytes(p);
+                const char * q0 = (const char *) q->data; const char * q1 = q0 + ggml_nbytes(q);
+                return p0 < q1 && q0 < p1;
+            };
+            const bool ok = vec && node->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) &&
+                node->ne[3] == 1 && ggml_is_contiguous(node) &&
+                (vv == node || (vv->op == GGML_OP_VIEW && vv->view_src == node && vv->data == node->data)) &&
+                vv->ne[0] == d*nh && vv->ne[1] == nt && vv->ne[2] == 1 && vv->ne[3] == 1 && ggml_is_contiguous(vv) &&
+                kv->type == GGML_TYPE_F32 && kv->nb[0] == sizeof(float) && kv->ne[0] == d*nh && kv->ne[1] == nt &&
+                kv->ne[2] == 1 && kv->ne[3] == 1 && kv->nb[1] % 16 == 0 && ggml_cuda_is_aligned(kv, 16) &&
+                kv->view_src != node && kv != node &&
+                sv->type == GGML_TYPE_F16 && sk->type == GGML_TYPE_F16 && sv->ne[0] == d*nh && sk->ne[0] == d*nh &&
+                sv->nb[0] == sizeof(half) && sk->nb[0] == sizeof(half) &&
+                sv->src[1]->type == sk->src[1]->type && (sv->src[1]->type == GGML_TYPE_I64 || sv->src[1]->type == GGML_TYPE_I32) &&
+                sv->src[1]->ne[0] == nt && sk->src[1]->ne[0] == nt && sv->src[1]->ne[1] == 1 && sk->src[1]->ne[1] == 1 &&
+                ggml_cuda_tensor_use_count(cgraph, node) == 1 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                (vv == node || (ggml_cuda_tensor_use_count(cgraph, vv) == 1 && !(vv->flags & GGML_TENSOR_FLAG_OUTPUT))) &&
+                !overlap(sv, x) && !overlap(sv, kv) && !overlap(sk, x) && !overlap(sk, kv) && !overlap(sv, sk) &&
+                !overlap(sv, sv->src[1]) && !overlap(sv, sk->src[1]) && !overlap(sk, sv->src[1]) && !overlap(sk, sk->src[1]);
+            if (ok) {
+                ggml_cuda_set_rows_kv_rms_args a;
+                a.k = (const float *) kv->data;
+                a.v = (const float *) x->data;
+                a.k_idx = sk->src[1]->data;
+                a.v_idx = sv->src[1]->data;
+                a.k_dst = (char *) sk->data;
+                a.v_dst = (char *) sv->data;
+                a.k_s1  = kv->nb[1] / sizeof(float);
+                a.v_s1  = x->nb[1] / sizeof(float);
+                a.v_s2  = x->nb[2] / sizeof(float);
+                a.k_idx_s = sk->src[1]->nb[0] / ggml_type_size(sk->src[1]->type);
+                a.v_idx_s = sv->src[1]->nb[0] / ggml_type_size(sv->src[1]->type);
+                a.k_dst_nb1 = sk->nb[1];
+                a.v_dst_nb1 = sv->nb[1];
+                a.d    = d;
+                a.nh   = nh;
+                a.ntok = nt;
+                a.eps  = eps;
+                a.idx_i64 = sv->src[1]->type == GGML_TYPE_I64;
+                ggml_cuda_op_set_rows_kv_rms(*cuda_ctx, a);
+                return last - i;
+            }
+        }
+    }
+
     // (after the GLU fusions, which own gate/up pairs) dense repacked Q8_0 matvecs sharing their activation (grouped by graph_optimize)
     if (ggml_cuda_repack_q8_multi_ok(node)) {
         int n = 1;

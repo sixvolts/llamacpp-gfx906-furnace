@@ -421,3 +421,58 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         GGML_ABORT("unsupported type %s", ggml_type_name(src0->type));
     }
 }
+
+template <typename idx_t>
+static __global__ void k_set_rows_kv_rms(const ggml_cuda_set_rows_kv_rms_args a) {
+    const int h   = blockIdx.x;
+    const int t   = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int n4  = a.d / 4;
+
+    const int64_t k_row = ((const idx_t *) a.k_idx)[t*a.k_idx_s];
+    const int64_t v_row = ((const idx_t *) a.v_idx)[t*a.v_idx_s];
+    half * kd = (half *) (a.k_dst + k_row*a.k_dst_nb1) + h*a.d;
+    half * vd = (half *) (a.v_dst + v_row*a.v_dst_nb1) + h*a.d;
+
+    if (tid < n4) {
+        const float4 k4 = ((const float4 *) (a.k + t*a.k_s1 + h*a.d))[tid];
+        kd[4*tid + 0] = ggml_cuda_cast<half>(k4.x);
+        kd[4*tid + 1] = ggml_cuda_cast<half>(k4.y);
+        kd[4*tid + 2] = ggml_cuda_cast<half>(k4.z);
+        kd[4*tid + 3] = ggml_cuda_cast<half>(k4.w);
+    }
+
+    // rms_norm_f32<float, 32, 1, true>
+    __shared__ float s_sum[32];
+    float4 xs = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float tmp = 0.0f;
+    if (tid < n4) {
+        xs = ((const float4 *) (a.v + t*a.v_s2 + h*a.v_s1))[tid];
+        tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+    }
+    tmp = block_reduce<block_reduce_method::SUM, 32>(tmp, s_sum);
+    const float scale = rsqrtf(tmp / a.d + a.eps);
+    if (tid < n4) {
+        // rounded to f32 (the RMS_NORM output), then to f16. On AMD the product and the conversion would
+        // otherwise combine into one v_fma_mix with a single rounding (fp contract off does not stop it)
+        float4 r = make_float4(scale*xs.x, scale*xs.y, scale*xs.z, scale*xs.w);
+#ifdef GGML_USE_HIP
+        asm volatile("" : "+v"(r.x), "+v"(r.y), "+v"(r.z), "+v"(r.w));
+#endif // GGML_USE_HIP
+        vd[4*tid + 0] = ggml_cuda_cast<half>(r.x);
+        vd[4*tid + 1] = ggml_cuda_cast<half>(r.y);
+        vd[4*tid + 2] = ggml_cuda_cast<half>(r.z);
+        vd[4*tid + 3] = ggml_cuda_cast<half>(r.w);
+    }
+}
+
+void ggml_cuda_op_set_rows_kv_rms(ggml_backend_cuda_context & ctx, const ggml_cuda_set_rows_kv_rms_args & a) {
+    GGML_ASSERT(a.d % 4 == 0 && a.d <= 128 && a.nh >= 1 && a.ntok >= 1);
+    const dim3 grid(a.nh, a.ntok, 1);
+    if (a.idx_i64) {
+        k_set_rows_kv_rms<int64_t><<<grid, 32, 0, ctx.stream()>>>(a);
+    } else {
+        k_set_rows_kv_rms<int32_t><<<grid, 32, 0, ctx.stream()>>>(a);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
