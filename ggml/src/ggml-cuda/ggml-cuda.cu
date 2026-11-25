@@ -6655,8 +6655,9 @@ static int ggml_cuda_match_dyn_conv(const ggml_cgraph * cgraph, int i, ggml_cuda
 
 // inkling2 relative-position bias: SUB(table, sink) -> CONT(PERMUTE 1,0,2,3) -> GET_ROWS(., pos) ->
 // CONT(PERMUTE 2,0,1,3 of [n_head, n_kv, n_tq, n_stream]) -> [CPY(mask) to f32] -> ADD(., mask) -> [CPY to f16];
-// returns the index of the last fused node, or -1
-static int ggml_cuda_match_rel_bias(const ggml_cgraph * cgraph, int i, ggml_cuda_rel_bias_args & a) {
+// returns the index of the last fused node, or -1. table_src: the tensor read in place of the table (a folded GEMM)
+static int ggml_cuda_match_rel_bias(const ggml_cgraph * cgraph, int i, ggml_cuda_rel_bias_args & a,
+        const ggml_tensor * table_src = nullptr) {
     const ggml_tensor * n[7];
     int last = ggml_cuda_collect_compute_nodes(cgraph, i, 5, n);
     if (last < 0) {
@@ -6766,7 +6767,7 @@ static int ggml_cuda_match_rel_bias(const ggml_cgraph * cgraph, int i, ggml_cuda
         return x0 < y1 && y0 < x1;
     };
     a.via_scratch = false;
-    const ggml_tensor * ins[4] = { tbl, sink, pos, mask };
+    const ggml_tensor * ins[4] = { table_src ? table_src : tbl, sink, pos, mask };
     size_t in_bytes = 0;
     for (int q = 0; q < 4; ++q) {
         a.in_scratch[q] = extent_overlap(out, ins[q]);
@@ -6792,7 +6793,7 @@ static int ggml_cuda_match_rel_bias(const ggml_cgraph * cgraph, int i, ggml_cuda
         if (fl && fl->op == GGML_OP_FILL && fl->type == GGML_TYPE_F32 && ggml_is_contiguous(fl) && !fl->view_src &&
                 ggml_nelements(fl) <= ggml_nelements(out)) {
             bool clash = false;
-            for (const ggml_tensor * in : { tbl, sink, pos, mask, (const ggml_tensor *) out }) {
+            for (const ggml_tensor * in : { ins[0], sink, pos, mask, (const ggml_tensor *) out }) {
                 clash = clash || overlap(fl, in);
             }
             clash = clash || a.via_scratch || a.in_scratch[0] || a.in_scratch[1] || a.in_scratch[2] || a.in_scratch[3];
@@ -6805,6 +6806,84 @@ static int ggml_cuda_match_rel_bias(const ggml_cgraph * cgraph, int i, ggml_cuda
         }
     }
     return last;
+}
+
+// PAD(w, one zero row at the end of dim 1) -> MUL_MAT(pad, r) = the rel bias table, read only by the rel bias
+// chain at i + 2 (ggml_cuda_match_rel_bias). Structural checks only (the reorder of ggml_cuda_rel_bias_gemm_reorder
+// uses it before allocation). The fold reproduces the rocBLAS F32 GEMM, so only where the MUL_MAT takes it on RDNA2.
+static bool ggml_cuda_match_rel_bias_gemm(const ggml_cgraph * cgraph, const int i, const int cc, const int warp_size) {
+    if (i + 2 >= cgraph->n_nodes || !GGML_CUDA_CC_IS_RDNA2(cc)) {
+        return false;
+    }
+    const ggml_tensor * pad = cgraph->nodes[i];
+    const ggml_tensor * mm  = cgraph->nodes[i + 1];
+    if (pad->op != GGML_OP_PAD || mm->op != GGML_OP_MUL_MAT || mm->src[0] != pad) {
+        return false;
+    }
+    const ggml_tensor * w = pad->src[0];
+    const ggml_tensor * r = mm->src[1];
+    const int32_t * pp = (const int32_t *) pad->op_params;
+    const int64_t K = GGML_CUDA_REL_BIAS_GEMM_K;
+    if (pp[0] != 0 || pp[1] != 0 || pp[2] != 0 || pp[3] != 1 || pp[4] != 0 || pp[5] != 0 || pp[6] != 0 || pp[7] != 0 || pp[8] != 0 ||
+            w->type != GGML_TYPE_F32 || pad->type != GGML_TYPE_F32 || r->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
+            w->ne[0] != K || w->nb[0] != sizeof(float) || w->ne[2] != 1 || w->ne[3] != 1 || w->ne[1] >= 12*1024 ||
+            r->ne[0] != K || r->nb[0] != sizeof(float) || r->ne[3] != 1 ||
+            mm->ne[0] != w->ne[1] + 1 || mm->ne[1] != r->ne[1] || mm->ne[2] != r->ne[2] || mm->ne[3] != 1 || !ggml_is_contiguous(mm)) {
+        return false;
+    }
+    if (ggml_cuda_tensor_use_count(cgraph, pad) != 1 || ggml_cuda_tensor_use_count(cgraph, mm) != 1 ||
+            (pad->flags & GGML_TENSOR_FLAG_OUTPUT) || (mm->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    // the dispatch of ggml_cuda_mul_mat for F32 src0: MMVF, MMF or cuBLAS (the quantized paths do not apply)
+    if (ggml_cuda_op_mul_mat_use_fwht(mm) || ggml_cuda_should_use_mmvf(pad, cc, warp_size, r->ne[1]) ||
+            ggml_cuda_should_use_mmf(pad->type, cc, warp_size, pad->ne, pad->nb, r->ne[1], /*mul_mat_id =*/ false)) {
+        return false;
+    }
+    const ggml_tensor * sub = cgraph->nodes[i + 2];
+    return sub->op == GGML_OP_SUB && sub->src[0] == mm;
+}
+
+// Moves the PAD and MUL_MAT of a rel bias table (ggml_cuda_match_rel_bias_gemm) right before its SUB, so that the
+// fold can take them with the rel bias chain. Both read only a weight and a tensor computed before the MUL_MAT,
+// and each has one consumer, the next of the two. Done before allocation; the order does not depend on the batch.
+static void ggml_cuda_rel_bias_gemm_reorder(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params,
+        const int cc, const int warp_size) {
+    constexpr int window = 64;
+    if (!GGML_CUDA_CC_IS_RDNA2(cc)) {
+        return;
+    }
+    for (int j = 2; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * sub = cgraph->nodes[j];
+        if (sub->op != GGML_OP_SUB || sub->src[0]->op != GGML_OP_MUL_MAT || sub->src[0]->src[0]->op != GGML_OP_PAD) {
+            continue;
+        }
+        const ggml_tensor * mm  = sub->src[0];
+        const ggml_tensor * pad = mm->src[0];
+        if (ggml_cuda_tensor_use_count(cgraph, pad) != 1 || ggml_cuda_tensor_use_count(cgraph, mm) != 1) {
+            continue;
+        }
+        int im = -1;
+        int ip = -1;
+        for (int k = j - 1; k >= 0 && k >= j - window; --k) {
+            if (cgraph->nodes[k] == mm) {
+                im = k;
+            } else if (cgraph->nodes[k] == pad) {
+                ip = k;
+                break;
+            }
+        }
+        if (ip < 0 || im < 0 || ip > im) {
+            continue;
+        }
+        std::rotate(cgraph->nodes + im, cgraph->nodes + im + 1, cgraph->nodes + j);     // mm at j - 1
+        std::rotate(cgraph->nodes + ip, cgraph->nodes + ip + 1, cgraph->nodes + j - 1); // pad at j - 2
+        // the fold reads r until its output is written
+        ggml_cuda_rel_bias_args a;
+        if (ggml_cuda_match_rel_bias_gemm(cgraph, j - 2, cc, warp_size) && ggml_cuda_match_rel_bias(cgraph, j, a) > 0) {
+            params->add_alloc_dep(params->user_data, mm->src[1], a.dst);
+        }
+    }
 }
 
 // REPEAT of a per-expert scale and the GET_ROWS of it by the expert ids, read only by the MoE weighted reduction
@@ -7208,7 +7287,22 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
-    static const bool rel_bias_off = getenv("GGML_CUDA_NO_REL_BIAS_FUSION") != nullptr;
+    static const bool rel_bias_off      = getenv("GGML_CUDA_NO_REL_BIAS_FUSION") != nullptr;
+    static const bool rel_bias_gemm_off = getenv("GGML_CUDA_NO_REL_BIAS_GEMM_FUSION") != nullptr;
+    if (!rel_bias_off && !rel_bias_gemm_off && node->op == GGML_OP_PAD &&
+            ggml_cuda_match_rel_bias_gemm(cgraph, i, ggml_cuda_info().devices[cuda_ctx->device].cc,
+                ggml_cuda_info().devices[cuda_ctx->device].warp_size)) {
+        const ggml_tensor * mm = cgraph->nodes[i + 1];
+        ggml_cuda_rel_bias_args args;
+        const int last = ggml_cuda_match_rel_bias(cgraph, i + 2, args, mm->src[1]);
+        if (last > 0 && args.table == mm) {
+            args.gemm_w = node->src[0];
+            args.gemm_r = mm->src[1];
+            ggml_cuda_op_rel_bias(*cuda_ctx, args);
+            return last - i;
+        }
+    }
+
     if (!rel_bias_off && node->op == GGML_OP_SUB) {
         ggml_cuda_rel_bias_args args;
         const int last = ggml_cuda_match_rel_bias(cgraph, i, args);
@@ -8892,6 +8986,12 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
         // TODO: consolidate fusion paths in graph_optimize and graph_compute
         ggml_cuda_set_device(cuda_ctx->device);
+        static const bool rel_bias_gemm_off = getenv("GGML_CUDA_NO_REL_BIAS_FUSION") != nullptr ||
+            getenv("GGML_CUDA_NO_REL_BIAS_GEMM_FUSION") != nullptr;
+        if (!rel_bias_gemm_off) {
+            ggml_cuda_rel_bias_gemm_reorder(cgraph, params, ggml_cuda_info().devices[cuda_ctx->device].cc,
+                ggml_cuda_info().devices[cuda_ctx->device].warp_size);
+        }
         for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
             if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
                 continue;

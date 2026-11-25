@@ -85,6 +85,123 @@ static __global__ void rel_bias_x8_f32(
     *(int4 *) (dst + (int64_t) i*8) = *(const int4 *) out;
 }
 
+// the same with table = MUL_MAT(PAD(w), r) folded in: one block per (kv chunk, head, token) projects the n_dist rows
+// into LDS by sequential fma over k from 0, the order of the rocBLAS F32 GEMM on RDNA2 for K = 16 (the padded row
+// is fma(0, r[k], s), like the GEMM over the zero row), then gathers like rel_bias_f32
+template <typename T_mask, typename T_dst, bool vec>
+static __global__ void rel_bias_gemm_f32(
+        const char * __restrict__ w, const int64_t w_nb1, const int n_w,
+        const char * __restrict__ r, const int64_t r_nb1, const int64_t r_nb2, const int n_dist,
+        const char * __restrict__ sink, const char * __restrict__ pos, const char * __restrict__ mask, T_dst * __restrict__ dst,
+        const int n_kv, const int n_tq, const int n_head, const int chunk,
+        const int64_t s_nb1, const int64_t s_nb2, const int64_t p_nb0, const int64_t p_nb1,
+        const int m_ne1, const int m_ne3, const int64_t m_nb0, const int64_t m_nb1, const int64_t m_nb3,
+        float * __restrict__ fill, const int n_fill, const float fill_val) {
+#pragma clang fp contract(off)
+    constexpr int K = GGML_CUDA_REL_BIAS_GEMM_K;
+    extern __shared__ float tbl[];
+    const int c   = blockIdx.x;
+    const int h   = blockIdx.y;
+    const int t   = blockIdx.z;
+    const int tid = threadIdx.x;
+    if (c == 0 && h == 0 && t == 0 && tid < n_fill) {
+        fill[tid] = fill_val;
+    }
+
+    float rk[K];
+    const float * rr = (const float *) (r + h*r_nb1 + t*r_nb2);
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+        rk[k] = rr[k];
+    }
+    for (int d = tid; d < n_dist; d += blockDim.x) {
+        float s = 0.0f;
+        if (d < n_w) {
+            const float * wr = (const float *) (w + d*w_nb1);
+#pragma unroll
+            for (int k = 0; k < K; ++k) {
+                s = fmaf(wr[k], rk[k], s);
+            }
+        } else {
+#pragma unroll
+            for (int k = 0; k < K; ++k) {
+                s = fmaf(0.0f, rk[k], s);
+            }
+        }
+        tbl[d] = s;
+    }
+    __syncthreads();
+
+    const int tq  = t % n_tq;
+    const int st  = t / n_tq;
+    const float sk = *(const float *) (sink + h*s_nb1 + t*s_nb2);
+    const char * pr = pos + t*p_nb1;
+    const char * mr = mask + (tq % m_ne1)*m_nb1 + (st % m_ne3)*m_nb3;
+    T_dst * dr = dst + ((int64_t) (st*n_head + h)*n_tq + tq)*n_kv;
+    const int kv0 = c*chunk;
+    const int kv1 = min(n_kv, kv0 + chunk);
+    if constexpr (vec) {
+        // 8 consecutive kv per thread, one 16-byte store of f16
+        for (int kv = kv0 + 8*tid; kv < kv1; kv += 8*blockDim.x) {
+            const int4 pa = *(const int4 *) (pr + kv*sizeof(int32_t));
+            const int4 pb = *(const int4 *) (pr + (kv + 4)*sizeof(int32_t));
+            const int  pv[8] = { pa.x, pa.y, pa.z, pa.w, pb.x, pb.y, pb.z, pb.w };
+            __align__(16) half out[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float m = ggml_cuda_cast<float>(((const T_mask *) mr)[kv + e]);
+                const float b = tbl[pv[e]] - sk;
+                out[e] = ggml_cuda_cast<half>(b + m);
+            }
+            *(int4 *) (dr + kv) = *(const int4 *) out;
+        }
+    } else {
+        for (int kv = kv0 + tid; kv < kv1; kv += blockDim.x) {
+            const int   d = *(const int32_t *) (pr + kv*p_nb0);
+            const float m = ggml_cuda_cast<float>(*(const T_mask *) (mr + kv*m_nb0));
+            const float b = tbl[d] - sk;
+            dr[kv] = ggml_cuda_cast<T_dst>(b + m);
+        }
+    }
+}
+
+template <typename T_mask, typename T_dst>
+static void rel_bias_gemm_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_rel_bias_args & a, char * out) {
+    const ggml_tensor * dst = a.dst;
+    const ggml_tensor * w   = a.gemm_w;
+    const ggml_tensor * r   = a.gemm_r;
+    const int n_dist = a.table->ne[0];
+    const int n_head = a.table->ne[1];
+    const int n_tok  = a.table->ne[2];
+    const int n_kv   = dst->ne[0];
+    const int n_tq   = dst->ne[1];
+    const int block  = 256;
+    GGML_ASSERT(n_tok <= 65535 && n_head <= 65535 && a.n_fill <= block);
+    // split the kv range when there are few (head, token) blocks, so that decode still fills the GPU
+    const int n_ht    = n_head*n_tok;
+    const int n_chunk = std::max(1, std::min((n_kv + 511)/512, (256 + n_ht - 1)/n_ht));
+    const int chunk   = (((n_kv + n_chunk - 1)/n_chunk) + 7)/8*8;
+    const dim3 grid((n_kv + chunk - 1)/chunk, n_head, n_tok);
+    const size_t smem = n_dist*sizeof(float);
+    bool vec = false;
+    if constexpr (std::is_same_v<T_dst, half>) {
+        vec = n_kv % 8 == 0 && a.pos->nb[0] == sizeof(int32_t) && a.pos->nb[1] % 16 == 0 && ((uintptr_t) a.pos->data % 16) == 0 &&
+            a.mask->nb[1] % 16 == 0 && a.mask->nb[3] % 16 == 0 && ((uintptr_t) a.mask->data % 16) == 0 && ((uintptr_t) out % 16) == 0;
+    }
+#define REL_BIAS_GEMM_ARGS \
+        (const char *) w->data, w->nb[1], (int) w->ne[1], (const char *) r->data, r->nb[1], r->nb[2], n_dist, \
+        (const char *) a.sink->data, (const char *) a.pos->data, (const char *) a.mask->data, (T_dst *) out, \
+        n_kv, n_tq, n_head, chunk, a.sink->nb[1], a.sink->nb[2], a.pos->nb[0], a.pos->nb[1], \
+        (int) a.mask->ne[1], (int) a.mask->ne[3], a.mask->nb[0], a.mask->nb[1], a.mask->nb[3], a.fill, (int) a.n_fill, a.fill_val
+    if (vec) {
+        rel_bias_gemm_f32<T_mask, T_dst, true><<<grid, block, smem, ctx.stream()>>>(REL_BIAS_GEMM_ARGS);
+    } else {
+        rel_bias_gemm_f32<T_mask, T_dst, false><<<grid, block, smem, ctx.stream()>>>(REL_BIAS_GEMM_ARGS);
+    }
+#undef REL_BIAS_GEMM_ARGS
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template <typename T_mask, typename T_dst>
 static void rel_bias_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_rel_bias_args & a) {
     const ggml_tensor * dst = a.dst;
@@ -93,6 +210,13 @@ static void rel_bias_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_rel
     char * out = (char *) dst->data;
     if (a.via_scratch) {
         out = scratch.alloc(ggml_nbytes(dst));
+    }
+    if (a.gemm_w) {
+        rel_bias_gemm_launch<T_mask, T_dst>(ctx, a, out);
+        if (a.via_scratch) {
+            CUDA_CHECK(cudaMemcpyAsync(dst->data, out, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, ctx.stream()));
+        }
+        return;
     }
     GGML_ASSERT(k <= UINT32_MAX && a.n_fill <= k);
     const int block = 256;
@@ -142,7 +266,7 @@ void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_cuda_rel_
     ggml_cuda_pool_alloc<char> copies[4] = { ggml_cuda_pool_alloc<char>(ctx.pool()), ggml_cuda_pool_alloc<char>(ctx.pool()),
                                              ggml_cuda_pool_alloc<char>(ctx.pool()), ggml_cuda_pool_alloc<char>(ctx.pool()) };
     ggml_tensor tmp[4];
-    const ggml_tensor ** ins[4] = { &a.table, &a.sink, &a.pos, &a.mask };
+    const ggml_tensor ** ins[4] = { a.gemm_w ? &a.gemm_r : &a.table, &a.sink, &a.pos, &a.mask };
     for (int q = 0; q < 4; ++q) {
         if (!a.in_scratch[q]) {
             continue;
