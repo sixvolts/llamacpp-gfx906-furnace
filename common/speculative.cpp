@@ -981,6 +981,18 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 };
 
 // DFlash: block-diffusion drafting with a draft-side KV cache injection
+// one block width for every drafting sequence (block drafters decode equal-size blocks): the widest of the
+// per-call caps that common_speculative_draft publishes on dp.n_max, at most the configured n_max
+static int32_t common_speculative_block_width(const common_speculative_draft_params_vec & dparams, const int32_t n_max) {
+    int32_t n = 0;
+    for (const auto & dp : dparams) {
+        if (dp.drafting) {
+            n = std::max(n, dp.n_max > 0 ? std::min(n_max, dp.n_max) : n_max);
+        }
+    }
+    return n;
+}
+
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_params_speculative_draft params;
 
@@ -1293,14 +1305,7 @@ public:
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
 
-        // one block width for every drafting sequence (the DSpark head needs equal-size blocks): the widest of the
-        // per-call caps that common_speculative_draft publishes on dp.n_max, at most the configured n_max
-        int32_t n_draft_block = 0;
-        for (const auto & dpx : dparams) {
-            if (dpx.drafting) {
-                n_draft_block = std::max(n_draft_block, dpx.n_max > 0 ? std::min(params.n_max, dpx.n_max) : params.n_max);
-            }
-        }
+        const int32_t n_draft_block = common_speculative_block_width(dparams, params.n_max);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -1497,14 +1502,7 @@ public:
 
         block_state.clear();
 
-        // one block width for every drafting sequence (the DSpark head needs equal-size blocks): the widest of the
-        // per-call caps that common_speculative_draft publishes on dp.n_max, at most the configured n_max
-        int32_t n_draft_block = 0;
-        for (const auto & dpx : dparams) {
-            if (dpx.drafting) {
-                n_draft_block = std::max(n_draft_block, dpx.n_max > 0 ? std::min(params.n_max, dpx.n_max) : params.n_max);
-            }
-        }
+        const int32_t n_draft_block = common_speculative_block_width(dparams, params.n_max);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -1688,14 +1686,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
 
-        // one block width for every drafting sequence (the DSpark head needs equal-size blocks): the widest of the
-        // per-call caps that common_speculative_draft publishes on dp.n_max, at most the configured n_max
-        int32_t n_draft_block = 0;
-        for (const auto & dpx : dparams) {
-            if (dpx.drafting) {
-                n_draft_block = std::max(n_draft_block, dpx.n_max > 0 ? std::min(params.n_max, dpx.n_max) : params.n_max);
-            }
-        }
+        const int32_t n_draft_block = common_speculative_block_width(dparams, params.n_max);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
