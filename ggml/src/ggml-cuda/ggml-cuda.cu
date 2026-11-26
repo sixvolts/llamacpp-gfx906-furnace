@@ -8163,6 +8163,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 }
             }
         case GGML_OP_OUT_PROD:
+            // cuBLAS only; rocBLAS has no gfx906 kernels
+            if (GGML_CUDA_CC_IS_GCN(ggml_cuda_info().devices[dev_ctx->device].cc)) {
+                return false;
+            }
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_GET_ROWS:
             {

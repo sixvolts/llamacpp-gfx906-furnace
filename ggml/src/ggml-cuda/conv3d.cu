@@ -302,7 +302,7 @@ void ggml_cuda_op_conv3d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         turing_mma_available(device.cc) || amd_wmma_available(device.cc) || amd_mfma_available(device.cc);
     const bool pointwise =
         KW == 1 && KH == 1 && KD == 1 && p[0] == 1 && p[1] == 1 && p[2] == 1 && p[3] == 0 && p[4] == 0 && p[5] == 0;
-    const bool    use_blas = pointwise && fast_fp16_hardware_available(device.cc);
+    const bool    use_blas = pointwise && fast_fp16_hardware_available(device.cc) && !GGML_CUDA_CC_IS_GCN(device.cc); // no gfx906 rocBLAS
     const int64_t limit    = INT_MAX - 256;
     const int64_t pw = IW + 2 * int64_t(p[3]), ph = IH + 2 * int64_t(p[4]), pd = ID + 2 * int64_t(p[5]);
     const bool    padded_fits = pw > 0 && pw <= limit && ph > 0 && ph <= limit && pd > 0 && pd <= limit &&
