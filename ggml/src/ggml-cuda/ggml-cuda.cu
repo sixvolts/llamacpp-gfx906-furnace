@@ -2411,8 +2411,13 @@ static __global__ void __launch_bounds__(256) gcn_f32_splitk_reduce(
 template <int MT, bool VEC>
 static __global__ void gcn_f32_gemm_skinny(
         const float * __restrict__ A, const float * __restrict__ B, float * __restrict__ C,
-        const int M, const int N, const int K, const int lda, const int ldb, const int ldc) {
+        const int M, const int N, const int K, const int lda, const int ldb, const int ldc,
+        const int64_t sA, const int64_t sB, const int64_t sC, const int r2) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    // blockIdx.y: matrix of a batch, A broadcast over r2 consecutive matrices
+    A += (int64_t) (blockIdx.y / r2) * sA;
+    B += (int64_t) blockIdx.y * sB;
+    C += (int64_t) blockIdx.y * sC;
     constexpr int n_waves   = GCN_F32_SKINNY_THREADS / warp_size;
     __shared__ float red[n_waves][MT];
 
@@ -2477,29 +2482,131 @@ template <int MT>
 static void gcn_f32_gemm_skinny_launch_mt(
         const float * A, const float * B, float * C,
         const int M, const int N, const int K, const int lda, const int ldb, const int ldc,
-        const bool vec, cudaStream_t stream) {
+        const bool vec, cudaStream_t stream, const int nb = 1, const int64_t sA = 0, const int64_t sB = 0,
+        const int64_t sC = 0, const int r2 = 1) {
     const dim3 block(GCN_F32_SKINNY_THREADS);
-    const dim3 grid(N);
+    const dim3 grid(N, nb);
     if (vec) {
-        gcn_f32_gemm_skinny<MT, true><<<grid, block, 0, stream>>>(A, B, C, M, N, K, lda, ldb, ldc);
+        gcn_f32_gemm_skinny<MT, true><<<grid, block, 0, stream>>>(A, B, C, M, N, K, lda, ldb, ldc, sA, sB, sC, r2);
     } else {
-        gcn_f32_gemm_skinny<MT, false><<<grid, block, 0, stream>>>(A, B, C, M, N, K, lda, ldb, ldc);
+        gcn_f32_gemm_skinny<MT, false><<<grid, block, 0, stream>>>(A, B, C, M, N, K, lda, ldb, ldc, sA, sB, sC, r2);
     }
 }
 
 static void gcn_f32_gemm_skinny_launch(
         const float * A, const float * B, float * C,
         const int M, const int N, const int K, const int lda, const int ldb, const int ldc,
-        cudaStream_t stream) {
-    const bool vec = K % 4 == 0 && lda % 4 == 0 && ldb % 4 == 0 &&
+        cudaStream_t stream, const int nb = 1, const int64_t sA = 0, const int64_t sB = 0, const int64_t sC = 0,
+        const int r2 = 1) {
+    const bool vec = K % 4 == 0 && lda % 4 == 0 && ldb % 4 == 0 && sA % 4 == 0 && sB % 4 == 0 &&
                      ((uintptr_t) A % 16 == 0) && ((uintptr_t) B % 16 == 0);
     if (M <= 4) {
-        gcn_f32_gemm_skinny_launch_mt<4>(A, B, C, M, N, K, lda, ldb, ldc, vec, stream);
+        gcn_f32_gemm_skinny_launch_mt<4>(A, B, C, M, N, K, lda, ldb, ldc, vec, stream, nb, sA, sB, sC, r2);
     } else if (M <= 8) {
-        gcn_f32_gemm_skinny_launch_mt<8>(A, B, C, M, N, K, lda, ldb, ldc, vec, stream);
+        gcn_f32_gemm_skinny_launch_mt<8>(A, B, C, M, N, K, lda, ldb, ldc, vec, stream, nb, sA, sB, sC, r2);
     } else {
-        gcn_f32_gemm_skinny_launch_mt<16>(A, B, C, M, N, K, lda, ldb, ldc, vec, stream);
+        gcn_f32_gemm_skinny_launch_mt<16>(A, B, C, M, N, K, lda, ldb, ldc, vec, stream, nb, sA, sB, sC, r2);
     }
+}
+
+// short reductions (K <= GCN_F32_TINYK_MAX_K): one thread per output, blockIdx.y the matrix of a batch
+// (Inkling's mix attention: [S, n_embd] x [S, nq] per token, S = 2..4)
+#define GCN_F32_TINYK_MAX_K 16
+static __global__ void __launch_bounds__(256) gcn_f32_gemm_tinyk(
+        const float * __restrict__ A, const float * __restrict__ B, float * __restrict__ C,
+        const int M, const int N, const int K, const int lda, const int ldb, const int ldc,
+        const int64_t sA, const int64_t sB, const int64_t sC, const int r2) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= M * N) {
+        return;
+    }
+    const int m = idx % M;
+    const int n = idx / M;
+    const float * a = A + (int64_t) (blockIdx.y / r2) * sA + (int64_t) m * lda;
+    const float * b = B + (int64_t) blockIdx.y * sB + (int64_t) n * ldb;
+    float acc = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        acc += a[k] * b[k];
+    }
+    C[(int64_t) blockIdx.y * sC + (int64_t) n * ldc + m] = acc;
+}
+
+// the same with more outputs per B row (N*K > 8): a block stages 256 rows of A and the whole B of its matrix in LDS
+// with coalesced loads (a lane per A row reads 64-byte strided rows otherwise; the Inkling rel bias [16, 1025] x
+// [16, 24] x 512: 6.0 -> 0.39 ms), then every lane does its row against all N columns
+#define GCN_F32_TINYK_LDS_MAX_NK 4096
+static __global__ void __launch_bounds__(256) gcn_f32_gemm_tinyk_lds(
+        const float * __restrict__ A, const float * __restrict__ B, float * __restrict__ C,
+        const int M, const int N, const int K, const int lda, const int ldb, const int ldc,
+        const int64_t sA, const int64_t sB, const int64_t sC, const int r2) {
+    extern __shared__ float lds_tinyk[];
+    float * as = lds_tinyk;            // [256][GCN_F32_TINYK_MAX_K + 1]
+    float * bs = lds_tinyk + 256 * (GCN_F32_TINYK_MAX_K + 1);
+    constexpr int ars = GCN_F32_TINYK_MAX_K + 1;
+    const int m0  = blockIdx.x * 256;
+    const int tid = threadIdx.x;
+    const float * Ab = A + (int64_t) (blockIdx.y / r2) * sA;
+    const float * Bb = B + (int64_t) blockIdx.y * sB;
+    for (int i = tid; i < 256 * K; i += 256) {
+        const int r = i / K;
+        const int k = i % K;
+        as[r * ars + k] = m0 + r < M ? Ab[(int64_t) (m0 + r) * lda + k] : 0.0f;
+    }
+    for (int i = tid; i < N * K; i += 256) {
+        const int n = i / K;
+        const int k = i % K;
+        bs[n * K + k] = Bb[(int64_t) n * ldb + k];
+    }
+    __syncthreads();
+    const int m = m0 + tid;
+    if (m >= M) {
+        return;
+    }
+    float a[GCN_F32_TINYK_MAX_K];
+#pragma unroll
+    for (int k = 0; k < GCN_F32_TINYK_MAX_K; ++k) {
+        a[k] = k < K ? as[tid * ars + k] : 0.0f;
+    }
+    float * c = C + (int64_t) blockIdx.y * sC + m;
+    for (int n = 0; n < N; ++n) {
+        float acc = 0.0f;
+#pragma unroll
+        for (int k = 0; k < GCN_F32_TINYK_MAX_K; ++k) {
+            if (k < K) {
+                acc += a[k] * bs[n * K + k];
+            }
+        }
+        c[(int64_t) n * ldc] = acc;
+    }
+}
+
+// a batch of F32 GEMMs in one launch when the shape suits the skinny or the short-K kernel; false otherwise
+static bool gcn_f32_gemm_batched(const float * A, const float * B, float * C,
+        const int M, const int N, const int K, const int lda, const int ldb, const int ldc,
+        const int nb, const int64_t sA, const int64_t sB, const int64_t sC, const int r2, cudaStream_t stream) {
+    if (nb > 65535) {
+        return false;
+    }
+    if (M <= GCN_F32_SKINNY_MAX_M) {
+        gcn_f32_gemm_skinny_launch(A, B, C, M, N, K, lda, ldb, ldc, stream, nb, sA, sB, sC, r2);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+    // the LDS kernel has a block per 256 rows and matrix: only when that fills the GPU (decode runs one matrix)
+    if (K <= GCN_F32_TINYK_MAX_K && N * K > 8 && N * K <= GCN_F32_TINYK_LDS_MAX_NK && (int64_t) ((M + 255) / 256) * nb >= 120) {
+        const dim3   grid((M + 255) / 256, nb);
+        const size_t nbytes = (256 * (GCN_F32_TINYK_MAX_K + 1) + (size_t) N * K) * sizeof(float);
+        gcn_f32_gemm_tinyk_lds<<<grid, 256, nbytes, stream>>>(A, B, C, M, N, K, lda, ldb, ldc, sA, sB, sC, r2);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+    if (K <= GCN_F32_TINYK_MAX_K) {
+        const dim3 grid((M * N + 255) / 256, nb);
+        gcn_f32_gemm_tinyk<<<grid, 256, 0, stream>>>(A, B, C, M, N, K, lda, ldb, ldc, sA, sB, sC, r2);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+    return false;
 }
 #endif // defined(GGML_USE_HIP)
 
@@ -2507,6 +2614,9 @@ static void gcn_f32_gemm_skinny_launch(
 // one F32 GEMM C[m + n*ldc] = sum_k A[m*lda + k]*B[n*ldb + k] with the GCN kernels (rocBLAS has no gfx906 Tensile)
 static void gcn_f32_gemm_launch(ggml_cuda_pool & pool, const float * A, const float * B, float * C,
         const int M, const int N, const int K, const int lda, const int ldb, const int ldc, cudaStream_t stream) {
+    if (gcn_f32_gemm_batched(A, B, C, M, N, K, lda, ldb, ldc, 1, 0, 0, 0, 1, stream)) {
+        return;
+    }
     if (M <= GCN_F32_SKINNY_MAX_M) {
         gcn_f32_gemm_skinny_launch(
             A, B, C,
@@ -2696,6 +2806,11 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     // GCN: every F32 GEMM, batched and broadcast ones included, on the GCN kernels, one launch per matrix
     if constexpr (compute_type == GGML_TYPE_F32) {
         if (GGML_CUDA_CC_IS_GCN(cc)) {
+            if (ne13 == 1 && ne03 == 1 && gcn_f32_gemm_batched((const float *) src0_ptr, (const float *) src1_ptr,
+                    (float *) dst_ptr, (int) ne01, (int) ne11, (int) ne10, (int) s01, (int) s11, (int) ldc, (int) ne12,
+                    s02, s12, (int64_t) (nbd2 / sizeof(float)), (int) r2, main_stream)) {
+                return;
+            }
             for (int64_t i13 = 0; i13 < ne13; ++i13) {
                 for (int64_t i12 = 0; i12 < ne12; ++i12) {
                     const float * A = (const float *) src0_ptr + (i12/r2)*s02 + (i13/r3)*s03;
@@ -3252,6 +3367,16 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
 #if defined(GGML_USE_HIP)
+    // batched F32 GEMMs with few rows or a short reduction (Inkling's per-token mix attention): one batched GCN launch
+    // in the cuBLAS path instead of mul_mat_vec_f, whose blocks each do a handful of FMAs here
+    static const bool no_gcn_batched = getenv("GGML_CUDA_NO_GCN_BATCHED_F32") != nullptr;
+    if (!no_gcn_batched && GGML_CUDA_CC_IS_GCN(cc) && src0->type == GGML_TYPE_F32 && ne12 > 1 && ne03 == 1 && ne13 == 1 &&
+            (ne01 <= GCN_F32_SKINNY_MAX_M || ne00 <= GCN_F32_TINYK_MAX_K) && ne12 % ne02 == 0 && ne12 <= 65535 &&
+            nb00 == sizeof(float) && nb10 == sizeof(float) && ggml_is_contiguous(dst)) {
+        ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+        return;
+    }
+
     // 2-8 columns (speculative verify): the same two shapes, each weight row read once for all columns
     if (GGML_CUDA_CC_IS_GCN(cc) && src0->type == GGML_TYPE_F32 && ne11 >= 2 && ne11 <= 16 && ne00 >= 1024 &&
             ne00 % 4 == 0 && ne01 <= 16384 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
