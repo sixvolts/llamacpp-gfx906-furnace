@@ -338,8 +338,9 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
                                         const int32_t & iqs) {
 
     const block_nvfp4 * bq4 = (const block_nvfp4 *) vbq + kbx;
-    // the 4 UE4M3 scales of the block in one load (the block is 4-aligned)
-    const uint32_t d4 = *(const uint32_t *) bq4->d;
+    // the 4 UE4M3 scales of the block in one load (blocks start 4-aligned in the buffer, as get_int_b4 assumes)
+    uint32_t d4;
+    memcpy(&d4, bq4->d, sizeof(d4));
     float sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < VDR_NVFP4_Q8_1_MMVQ/2; i++) {
