@@ -1,3 +1,4 @@
+#include <mutex>
 #include "repack-gcn.cuh"
 #include "convert.cuh"
 #include "quantize.cuh"
@@ -5516,7 +5517,7 @@ static const block_q8_1 * repack_quantize_x(ggml_backend_cuda_context & ctx, con
         const int64_t ne10_padded, ggml_cuda_pool_alloc<char> & fallback, cudaStream_t stream) {
     const size_t bytes = src1->ne[3] * src1->ne[2] * src1->ne[1] * ne10_padded * sizeof(block_q8_1) / QK8_1;
     auto quantize = [&](char * out) {
-        quantize_row_q8_1_cuda((const float *) src1->data, nullptr, out, GGML_TYPE_Q8_0, src1->ne[0],
+        quantize_row_q8_1_cuda((const float *) src1->data, out, src1->ne[0],
             src1->nb[1] / sizeof(float), src1->nb[2] / sizeof(float), src1->nb[3] / sizeof(float),
             ne10_padded, src1->ne[1], src1->ne[2], src1->ne[3], stream);
     };
@@ -5641,12 +5642,11 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
     auto quantize_x = [&](char * xq_out) {
         const int64_t s11 = src1->nb[1] / sizeof(float);
         const int64_t s12 = src1->nb[2] / sizeof(float);
-        quantize_row_q8_1_cuda((const float *) src1->data, nullptr, xq_out,
-            src0->type, ne10, s11, s12, s12 * src1->ne[2], ne10_padded,
+        quantize_row_q8_1_cuda((const float *) src1->data, xq_out, ne10, s11, s12, s12 * src1->ne[2], ne10_padded,
             src1->ne[1], src1->ne[2], 1, stream);
     };
     auto route = [&](int32_t * s1, int32_t * d, int32_t * b, int32_t * to, int32_t * te) {
-        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, s1, d, b,
+        ggml_cuda_launch_mm_ids_helper_bounds((const int32_t *) ids->data, s1, d, b,
             ne02, n_tokens, n_expert_used, src1->ne[1], si1, sis1, /*write_inverse =*/ false, stream);
         CUDA_CHECK(cudaGetLastError());
         repack_tile_map<16 * TN_ID><<<1, 1024, 0, stream>>>(b, to, te, ne02);
@@ -6237,12 +6237,14 @@ static size_t ggml_backend_cuda_repack_buffer_type_get_alloc_size(
 }
 
 static const ggml_backend_buffer_type_i ggml_backend_cuda_repack_buffer_type_interface = {
-    /* .get_name       = */ ggml_backend_cuda_repack_buffer_type_get_name,
-    /* .alloc_buffer   = */ ggml_backend_cuda_repack_buffer_type_alloc_buffer,
-    /* .get_alignment  = */ ggml_backend_cuda_repack_buffer_type_get_alignment,
-    /* .get_max_size   = */ nullptr,
-    /* .get_alloc_size = */ ggml_backend_cuda_repack_buffer_type_get_alloc_size,
-    /* .is_host        = */ nullptr,
+    /* .get_name         = */ ggml_backend_cuda_repack_buffer_type_get_name,
+    /* .alloc_buffer     = */ ggml_backend_cuda_repack_buffer_type_alloc_buffer,
+    /* .alloc_buffer_n   = */ nullptr,
+    /* .get_alignment    = */ ggml_backend_cuda_repack_buffer_type_get_alignment,
+    /* .get_max_size     = */ nullptr,
+    /* .get_alloc_size   = */ ggml_backend_cuda_repack_buffer_type_get_alloc_size,
+    /* .get_alloc_size_n = */ nullptr,
+    /* .is_host          = */ nullptr,
 };
 
 ggml_backend_buffer_type_t ggml_backend_cuda_repack_buffer_type(int device) {

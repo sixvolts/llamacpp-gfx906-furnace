@@ -18,12 +18,14 @@ class llama_memory_recurrent : public llama_memory_i {
 public:
     llama_memory_recurrent(
             const llama_model & model,
+                         bool   no_alloc,
                     ggml_type   type_r,
                     ggml_type   type_s,
                          bool   offload,
                      uint32_t   mem_size,
                      uint32_t   n_seq_max,
                      uint32_t   n_rs_seq,
+                         bool   rs_replay,
         const layer_filter_cb & filter);
 
     ~llama_memory_recurrent() = default;
@@ -76,6 +78,9 @@ public:
     // per-seq rollback index
     std::vector<uint32_t> rs_idx;
 
+    // deferred commit: keep one state plane plus the inputs of the last ubatch, replay the accepted part in the next ubatch
+    bool rs_replay = false;
+
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
     // computed before each graph build
@@ -91,9 +96,13 @@ public:
         int32_t   src0 = -1; // like src, but only used when setting the inputs (allowing to copy once)
         int32_t   tail = -1;
 
-        // largest rollback whose snapshot the last ubatch guarantees: a ubatch of n tokens writes the states
-        // after its last min(n, n_rs_seq + 1) tokens, so the state before the ubatch (rollback n) is never there
+        // largest rollback whose snapshot the last ubatch guarantees: a ubatch of n <= n_rs_seq + 1 tokens
+        // writes snapshots 0..n-1, a longer one only guarantees the final state (ggml_ssm_scan)
         uint32_t rs_max = 0;
+
+        // rs_replay: valid tokens in the pending rows, and the pending tokens the current ubatch replays
+        uint32_t rs_pend = 0;
+        uint32_t rs_rep  = 0;
 
         std::set<llama_seq_id> seq_id;
 
@@ -117,6 +126,10 @@ public:
     std::vector<ggml_tensor *> s_l;
     // a second conv history that must stay replicated across devices, so it cannot share the r row
     std::vector<ggml_tensor *> p_l;
+    // rs_replay pending gdn inputs: k, v, and the gates then the betas
+    std::vector<ggml_tensor *> spk_l;
+    std::vector<ggml_tensor *> spv_l;
+    std::vector<ggml_tensor *> spgb_l;
 
 private:
     //const llama_model & model;
@@ -124,10 +137,10 @@ private:
 
     const uint32_t n_seq_max = 1;
 
-    // ggml contexts for the KV cache along with the allocated backend buffers:
-    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
+    // ggml contexts for the RS cache along with the allocated backend buffers:
+    llama_memory_bufs ctxs_bufs;
 
-    // no layer passed the filter, so the module holds positions only
+    // true if no layers - can happen if the layer filter removes all layers
     bool is_empty() const;
 
     size_t total_size() const;
@@ -183,18 +196,14 @@ public:
     ggml_tensor * get_r_l(int32_t il) const;
     ggml_tensor * get_s_l(int32_t il) const;
     ggml_tensor * get_p_l(int32_t il) const;
+    ggml_tensor * get_spk_l (int32_t il) const;
+    ggml_tensor * get_spv_l (int32_t il) const;
+    ggml_tensor * get_spgb_l(int32_t il) const;
 
     int32_t s_copy(int i) const;
 
-    // state rows the graph copies for cells in the range that the ubatch does not own
-    uint32_t get_n_rs_extra(uint32_t n_seqs) const;
-
-    // s_copy holds the n_rs plane-0 sources, then planes 1..n_rs_seq of the n_rs - n_seqs extra cells, so
-    // that a cell moved by find_slot keeps its rollback snapshots; the extra copy uses every plane or none
-    uint32_t get_n_s_copy      (uint32_t n_seqs) const;
-    uint32_t get_n_s_copy_extra(uint32_t n_seqs) const;
-
-    void set_input_s_copy(int32_t * data, uint32_t n_seqs) const;
+    bool     get_rs_replay() const;
+    uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
 
 private:
     const llama_memory_status status;
