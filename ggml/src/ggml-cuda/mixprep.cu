@@ -81,7 +81,8 @@ static __global__ void __launch_bounds__(1024, 1) mix_attn_f32(const ggml_cuda_m
     constexpr int MS = S_T  ? S_T  : GGML_CUDA_MIX_PREP_MAX_STATES;
     constexpr int MQ = NQ_T ? NQ_T : GGML_CUDA_MIX_ATTN_MAX_Q;
 
-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    // 32-lane logical warps, also on wave64 (GCN): the reductions are 32 wide and s_red has 1024/32 columns
+    constexpr int warp_size = 32;
     constexpr int ngroups   = 1024/score_block;
     constexpr int nrounds   = (MS + ngroups - 1)/ngroups;
 

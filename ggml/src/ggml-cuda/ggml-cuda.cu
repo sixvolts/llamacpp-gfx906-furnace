@@ -6258,31 +6258,42 @@ static int ggml_cuda_match_mix_attn(const ggml_cgraph * cgraph, int last, const 
     // the kernels upstream would launch: mul_mat_vec_f for the scores; for the output mul_mat_vec_f with one
     // warp for even S, else the BLAS GEMM, replayed as a sequential fma (checked by the inkling2 gate)
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
-    if (!ggml_cuda_should_use_mmvf(norm, cc, warp_size, nq)) {
-        return -1;
-    }
-    const int score_block = ggml_cuda_mmvf_block_size(E, cc, warp_size);
-    if (warp_size != 32 || 1024 % score_block != 0) {
-        return -1;
-    }
-    bool seq_fma = false;
-    if (S % 2 == 0) {
-        if (!ggml_cuda_should_use_mmvf(trans, cc, warp_size, nq) || ggml_cuda_mmvf_block_size(S, cc, warp_size) != 32) {
+    int  score_block = 256;
+    bool seq_fma     = false;
+    if (warp_size == 64) {
+        // wave64 (GCN): the unfused path has no upstream kernel order to replay here (GCN GEMMs, 64-wide and DPP
+        // reductions), so the kernel runs its 32-lane logical warps with the 256-thread score blocks
+        static const bool no_w64 = getenv("GGML_CUDA_NO_MIX_ATTN_W64") != nullptr;
+        if (no_w64) {
             return -1;
         }
+        seq_fma = S % 2 != 0;
     } else {
-        // only where the replay was checked against the BLAS GEMM: hipBLAS/rocBLAS on the inkling2 state counts at one
-        // token. With more tokens the output is a batched GEMM, for which rocBLAS takes another kernel and order
-        // (gemvt_warp_reduce at 3 tokens on gfx1030)
-        static const bool no_seq = getenv("GGML_CUDA_NO_MIX_ATTN_ODD") != nullptr;
-#ifndef GGML_USE_HIP
-        return -1;
-#endif
-        if (no_seq || (S != 3 && S != 5) || T != 1 ||
-                ggml_cuda_should_use_mmf(trans->type, cc, warp_size, trans->ne, trans->nb, nq, false)) {
+        if (!ggml_cuda_should_use_mmvf(norm, cc, warp_size, nq)) {
             return -1;
         }
-        seq_fma = true;
+        score_block = ggml_cuda_mmvf_block_size(E, cc, warp_size);
+        if (warp_size != 32 || 1024 % score_block != 0) {
+            return -1;
+        }
+        if (S % 2 == 0) {
+            if (!ggml_cuda_should_use_mmvf(trans, cc, warp_size, nq) || ggml_cuda_mmvf_block_size(S, cc, warp_size) != 32) {
+                return -1;
+            }
+        } else {
+            // only where the replay was checked against the BLAS GEMM: hipBLAS/rocBLAS on the inkling2 state counts at one
+            // token. With more tokens the output is a batched GEMM, for which rocBLAS takes another kernel and order
+            // (gemvt_warp_reduce at 3 tokens on gfx1030)
+            static const bool no_seq = getenv("GGML_CUDA_NO_MIX_ATTN_ODD") != nullptr;
+#ifndef GGML_USE_HIP
+            return -1;
+#endif
+            if (no_seq || (S != 3 && S != 5) || T != 1 ||
+                    ggml_cuda_should_use_mmf(trans->type, cc, warp_size, trans->ne, trans->nb, nq, false)) {
+                return -1;
+            }
+            seq_fma = true;
+        }
     }
     // the output is written while every block reads its own states and the query
     auto overlap = [](const ggml_tensor * x, const ggml_tensor * y) {
@@ -10582,31 +10593,31 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 
     #ifdef __CUDA_ARCH_LIST__
         features.push_back({ "ARCHS", STRINGIFY(__CUDA_ARCH_LIST__) });
-    #endif
+#endif
 
     #ifdef GGML_CUDA_FORCE_MMQ
         features.push_back({ "FORCE_MMQ", "1" });
-    #endif
+#endif
 
     #ifdef GGML_CUDA_FORCE_CUBLAS
         features.push_back({ "FORCE_CUBLAS", "1" });
-    #endif
+#endif
 
     #ifndef GGML_USE_VMM
         features.push_back({ "NO_VMM", "1" });
-    #endif
+#endif
 
     #ifdef GGML_CUDA_NO_PEER_COPY
         features.push_back({ "NO_PEER_COPY", "1" });
-    #endif
+#endif
 
     #ifdef GGML_CUDA_USE_GRAPHS
         features.push_back({ "USE_GRAPHS", "1" });
-    #endif
+#endif
 
     #ifdef GGML_CUDA_FA_QUANTS
         features.push_back({ "FA_QUANTS", GGML_CUDA_FA_QUANTS });
-    #endif
+#endif
 
     {
         const auto & info = ggml_cuda_info();
