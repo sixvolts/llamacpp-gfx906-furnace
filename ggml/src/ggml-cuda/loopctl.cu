@@ -41,7 +41,7 @@ void ggml_cuda_op_loop_ctl_mix(ggml_backend_cuda_context & ctx, const ggml_cuda_
     CUDA_CHECK(cudaGetLastError());
 }
 
-// one warp per output row: the dot products are those of mul_mat_vec_f<float, float, T, 32>
+// one 32-lane (logical) warp per output row: the dot products are those of mul_mat_vec_f<float, float, T, 32>
 template <int T>
 static __global__ void loop_ctl_mm_f32(const ggml_cuda_loop_ctl_mm_args a) {
     const int row  = blockIdx.x*(blockDim.x/WARP_SIZE) + threadIdx.x/WARP_SIZE;

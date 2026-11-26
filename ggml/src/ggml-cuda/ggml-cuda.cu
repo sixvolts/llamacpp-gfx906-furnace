@@ -7385,9 +7385,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             if (K % 2 == 0 && wf->type == GGML_TYPE_F32 && wg->type == GGML_TYPE_F32 && ggml_are_same_shape(wf, wg) &&
                 ggml_is_contiguous(wf) && ggml_is_contiguous(wg) && wf->ne[2] == 1 && wf->ne[3] == 1 &&
                 x->type == GGML_TYPE_F32 && x->ne[0] == K && x->ne[2] == 1 && x->ne[3] == 1 && x->nb[0] == sizeof(float) &&
-                x->nb[1] % (2*sizeof(float)) == 0 && ggml_cuda_is_aligned(x, 8) && T >= 1 && T <= 8 && ws == 32 &&
-                ggml_cuda_should_use_mmvf(wf, cc, ws, T) && ggml_cuda_should_use_mmvf(wg, cc, ws, T) &&
-                ggml_cuda_mmvf_block_size(K, cc, ws) == 32 &&
+                x->nb[1] % (2*sizeof(float)) == 0 && ggml_cuda_is_aligned(x, 8) && T >= 1 && T <= 8 &&
+                // 32 wide: where upstream takes mul_mat_vec_f with one warp per row (same sums); wave64 (GCN): no upstream
+                // order to match, the kernel runs 32-lane logical warps (GGML_CUDA_NO_LOOP_CTL_MM_W64=1 turns it off)
+                ((ws == 64 && getenv("GGML_CUDA_NO_LOOP_CTL_MM_W64") == nullptr) ||
+                 (ws == 32 && ggml_cuda_should_use_mmvf(wf, cc, ws, T) && ggml_cuda_should_use_mmvf(wg, cc, ws, T) &&
+                  ggml_cuda_mmvf_block_size(K, cc, ws) == 32)) &&
                 ggml_cuda_tensor_use_count(cgraph, node) == 1 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
                 const ggml_tensor * dst = args.dst;
                 auto overlap = [](const ggml_tensor * p, const ggml_tensor * q) {
