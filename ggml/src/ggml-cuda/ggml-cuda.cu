@@ -6271,12 +6271,15 @@ static int ggml_cuda_match_mix_attn(const ggml_cgraph * cgraph, int last, const 
             return -1;
         }
     } else {
-        // only where the replay was checked against the BLAS GEMM: hipBLAS/rocBLAS on the inkling2 state counts
+        // only where the replay was checked against the BLAS GEMM: hipBLAS/rocBLAS on the inkling2 state counts at one
+        // token. With more tokens the output is a batched GEMM, for which rocBLAS takes another kernel and order
+        // (gemvt_warp_reduce at 3 tokens on gfx1030)
         static const bool no_seq = getenv("GGML_CUDA_NO_MIX_ATTN_ODD") != nullptr;
 #ifndef GGML_USE_HIP
         return -1;
 #endif
-        if (no_seq || (S != 3 && S != 5) || ggml_cuda_should_use_mmf(trans->type, cc, warp_size, trans->ne, trans->nb, nq, false)) {
+        if (no_seq || (S != 3 && S != 5) || T != 1 ||
+                ggml_cuda_should_use_mmf(trans->type, cc, warp_size, trans->ne, trans->nb, nq, false)) {
             return -1;
         }
         seq_fma = true;
