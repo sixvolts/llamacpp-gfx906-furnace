@@ -2832,6 +2832,13 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         }
     }
 
+#if defined(GGML_USE_HIP)
+    // GCN: rocBLAS has no gfx906 kernels, so F16/BF16 and quantized GEMMs convert src0 and run the GCN F32 GEMM
+    if (GGML_CUDA_CC_IS_GCN(cc)) {
+        compute_type = GGML_TYPE_F32;
+    }
+#endif // defined(GGML_USE_HIP)
+
     constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
     const size_t src0_f32_size = ggml_nelements(src0) * sizeof(float);
 
