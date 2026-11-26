@@ -2920,6 +2920,7 @@ struct common_speculative {
     // accepted draft tokens of each sequence
     std::vector<float> acc_ema;
     int32_t            n_max_cap = 0;
+    int32_t            n_ad_min  = 1; // floor of the adaptive cap: n_min, as a shorter draft is dropped and never verified
     bool               adaptive  = false;
 };
 
@@ -3522,6 +3523,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .impls       = */ std::move(impls),
         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
         /* .synth_probs = */ {},
+        /* .acc_ema     = */ {},
+        /* .n_max_cap   = */ 0,
+        /* .n_ad_min    = */ 1,
+        /* .adaptive    = */ false,
     });
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
@@ -3531,7 +3536,23 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     // at a small cap (MTP's default 3) the controller can only wander off the optimum
     constexpr int32_t n_max_adaptive_min = 4;
     result->n_max_cap = n_max_effective;
-    result->adaptive  = n_max_effective >= n_max_adaptive_min && getenv("LLAMA_SPEC_NO_ADAPTIVE") == nullptr;
+    // model drafters only: the n-gram drafters cost nothing per extra token, and a cut lookup draft is lost
+    const bool model_drafters = std::none_of(result->impls.begin(), result->impls.end(), [](const auto & impl) {
+        switch (impl->type) {
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+                return true;
+            default:
+                return false;
+        }
+    });
+    const char * no_adaptive = getenv("LLAMA_SPEC_NO_ADAPTIVE");
+    result->n_ad_min  = std::clamp(params.draft.n_min, 1, std::max(1, n_max_effective));
+    result->adaptive  = n_max_effective >= n_max_adaptive_min && model_drafters &&
+        !(no_adaptive != nullptr && std::atoi(no_adaptive) != 0);
     result->acc_ema.assign(n_seq, (float) n_max_effective);
     if (result->adaptive) {
         SPC_INF("adaptive draft length enabled (cap = %d, set LLAMA_SPEC_NO_ADAPTIVE=1 to disable)\n", n_max_effective);
@@ -3642,7 +3663,7 @@ void common_speculative_draft(common_speculative * spec) {
         auto & dp = dparams[seq_id];
         n_max_saved[seq_id] = dp.n_max;
         if (spec->adaptive && dp.drafting) {
-            const int32_t n_ad = std::clamp((int32_t) std::lround(spec->acc_ema[seq_id] * 1.3f) + 1, 1, spec->n_max_cap);
+            const int32_t n_ad = std::clamp((int32_t) std::lround(spec->acc_ema[seq_id] * 1.3f) + 1, spec->n_ad_min, spec->n_max_cap);
             dp.n_max = dp.n_max > 0 ? std::min(dp.n_max, n_ad) : n_ad;
         }
     }
