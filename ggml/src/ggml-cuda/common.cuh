@@ -1054,16 +1054,14 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
     const __nv_fp8_e4m3 xf = *reinterpret_cast<const __nv_fp8_e4m3 *>(&bits);
     return static_cast<float>(xf) / 2;
 #else
-    if (x == 0 || (x == 0x7F && x != 0xFF)) { // Convert NaN to 0.0f
-        return 0.0f;
-    }
     const uint32_t exp = (x >> 3) & 0xF;
     const uint32_t man = x & 0x7;
-    // exact either way: subnormals are man * 2^-10, normals (1 + man/8) * 2^(exp-8) built from the bits
-    if (exp == 0) {
-        return (float) man * 0x1p-10f;
-    }
-    return __uint_as_float(((exp + 119) << 23) | (man << 20));
+    // exact either way: subnormals (and 0) are man * 2^-10, normals (1 + man/8) * 2^(exp-8) built from the bits;
+    // selects rather than branches, the NaN 0x7F gives 0.0f
+    const float sub = (float) man * 0x1p-10f;
+    const float nrm = __uint_as_float(((exp + 119) << 23) | (man << 20));
+    const float v   = exp == 0 ? sub : nrm;
+    return x == 0x7F ? 0.0f : v;
 #endif // defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP)
 #endif // defined(GGML_USE_HIP) && defined(CDNA3) && defined(FP8_AVAILABLE) && HIP_VERSION >= 60200000
 }

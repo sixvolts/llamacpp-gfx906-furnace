@@ -338,6 +338,8 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
                                         const int32_t & iqs) {
 
     const block_nvfp4 * bq4 = (const block_nvfp4 *) vbq + kbx;
+    // the 4 UE4M3 scales of the block in one load (the block is 4-aligned)
+    const uint32_t d4 = *(const uint32_t *) bq4->d;
     float sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < VDR_NVFP4_Q8_1_MMVQ/2; i++) {
@@ -354,7 +356,7 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
         sumi = ggml_cuda_dp4a(v1.x, get_int_b4(bq8->qs, i8 + 1), sumi);
         sumi = ggml_cuda_dp4a(v1.y, get_int_b4(bq8->qs, i8 + 3), sumi);
 
-        const float d = ggml_cuda_ue4m3_to_fp32(bq4->d[is]) * __low2float(bq8->ds);
+        const float d = ggml_cuda_ue4m3_to_fp32((uint8_t) (d4 >> (8*is))) * __low2float(bq8->ds);
         sum += d * float(sumi);
     }
 
