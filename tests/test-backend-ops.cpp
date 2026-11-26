@@ -4695,6 +4695,57 @@ struct test_conv_store : public test_case {
     }
 };
 
+// the conv state store (CONCAT + CPY of its last columns to the state) followed by the static short convolution
+// that reads the CONCAT: SSM_CONV -> ADD(res, .) -> SCALE [-> ADD(res2, .)]; the CUDA backend folds the store
+// into the convolution. The state is checked through a sum after the convolution
+struct test_conv_fold : public test_case {
+    const int64_t n_ch;
+    const int64_t n_tokens;
+    const int64_t n_seqs;
+    const bool    post_add;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CONV_FOLD";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_ch, n_tokens, n_seqs, post_add);
+    }
+
+    test_conv_fold(int64_t n_ch = 2304, int64_t n_tokens = 1, int64_t n_seqs = 1, bool post_add = false)
+        : n_ch(n_ch), n_tokens(n_tokens), n_seqs(n_seqs), post_add(post_add) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t d_conv = 4;
+        const int64_t n_past = d_conv - 1;
+        ggml_tensor * state   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_past*n_ch, n_seqs + 1);
+        ggml_tensor * history = ggml_scale(ctx, ggml_reshape_3d(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_past*n_ch, n_seqs), n_past, n_ch, n_seqs), 1.0f);
+        ggml_tensor * cur     = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_ch, n_tokens*n_seqs), 1.0f);
+        ggml_tensor * w       = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, n_ch);
+        ggml_tensor * res     = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_ch, n_tokens*n_seqs), 1.0f);
+
+        ggml_tensor * x = ggml_concat(ctx, history, ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, n_ch, n_tokens, n_seqs)), 0);
+        ggml_tensor * last = ggml_view_3d(ctx, x, n_past, n_ch, n_seqs, x->nb[1], x->nb[2], ggml_row_size(x->type, n_tokens));
+        ggml_tensor * cell = ggml_view_2d(ctx, state, n_past*n_ch, n_seqs, state->nb[1], state->nb[1]);
+        ggml_tensor * st   = ggml_cpy(ctx, last, cell);
+        if (gf) {
+            ggml_build_forward_expand(gf, st); // the store before the convolution, as in the model graph
+        }
+
+        ggml_tensor * out = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, w), n_ch, n_tokens*n_seqs);
+        out = ggml_scale(ctx, ggml_add(ctx, res, out), 1.0f/sqrtf(2*d_conv + 1));
+        if (post_add) {
+            out = ggml_add(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_ch, n_tokens*n_seqs), out);
+        }
+        out = ggml_add(ctx, ggml_sum(ctx, out), ggml_sum(ctx, ggml_scale(ctx, st, 1.0f)));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // inkling2 loop controller gate: CONCAT(RMS_NORM([CONT] cur), RMS_NORM(CONT(view of messages))) along dim 0
 struct test_ctl_prep : public test_case {
     const int64_t n_embd;
@@ -13056,6 +13107,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     for (int64_t n_tok : {1, 5, 64}) {
         test_cases.emplace_back(new test_situ({ 1152, 8, n_tok }));
+        if (n_tok <= 32) {
+            for (int64_t n_ch : { 128, 1024, 2304 }) {
+                test_cases.emplace_back(new test_conv_fold(n_ch, n_tok, 1, false));
+                test_cases.emplace_back(new test_conv_fold(n_ch, n_tok, 1, true));
+                test_cases.emplace_back(new test_conv_fold(n_ch, n_tok, 2, false));
+            }
+        }
         test_cases.emplace_back(new test_situ({ 100, 3, n_tok }, 2.0f, 7.0f));
     }
     for (int64_t n_tok : {1, 4, 33}) {

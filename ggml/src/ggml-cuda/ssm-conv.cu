@@ -634,3 +634,57 @@ void ggml_cuda_op_ssm_conv_resid(ggml_backend_cuda_context & ctx, ggml_tensor * 
     ssm_conv_f32_cuda<false>((const float *) src0->data, (const float *) src1->data, nullptr, src0->nb[0], src0->nb[1], src0->nb[2],
         src1->nb[1], (float *) dst->data, sizeof(float), nr*sizeof(float), nr*n_t*sizeof(float), nc, nr, n_t, n_s, ctx.stream(), &r);
 }
+
+// ssm_conv_f32<false, 128, 4, true> with the window read from a and b and the state store of conv_store_f32: the same
+// expressions in the same order for the output, the same values for the state
+static __global__ void __launch_bounds__(128) ssm_conv_fold_f32(const ggml_cuda_ssm_conv_fold_args p) {
+    constexpr int d_conv = 4;
+    const int c = blockIdx.y*blockDim.x + threadIdx.x;
+    const int s = blockIdx.x;
+
+    const float3 h  = *(const float3 *) (p.a + c*p.a_s1 + s*p.a_s2);
+    const float4 w4 = *(const float4 *) (p.w + c*p.w_s1);
+    const float  w[d_conv] = { w4.x, w4.y, w4.z, w4.w };
+    const float * bc = p.b + c*p.b_s1 + s*p.b_s2;
+    float * stc = p.st + c*(d_conv - 1) + s*p.st_s;
+
+    // the input columns: 0..2 the history, 3.. the tokens; the last 3 go to the state
+    float x[d_conv] = { h.x, h.y, h.z, bc[0] };
+    const int n_t = p.n_t;
+#pragma unroll
+    for (int j = 0; j < d_conv; j++) {
+        if (j >= n_t) {
+            stc[j - n_t] = x[j];
+        }
+    }
+
+    for (int i = 0; i < n_t; i++) {
+        if (i > 0) {
+            const int col = i + d_conv - 1;
+            x[(i - 1) % d_conv] = bc[i*p.b_s0];
+            if (col >= n_t) {
+                stc[col - n_t] = x[(i - 1) % d_conv];
+            }
+        }
+        float sumf = 0.0f;
+#pragma unroll
+        for (int j = 0; j < d_conv; j++) {
+            sumf += x[(i + j) % d_conv] * w[j];
+        }
+        sumf += 0.0f; // the absent bias
+        const int64_t k = ((int64_t) s*n_t + i)*p.nch + c;
+        const float sr = p.res[k] + sumf;
+        float y = p.scale * sr + p.bias;
+        if (p.res2) {
+            y = p.res2[k] + y;
+        }
+        p.dst[k] = y;
+    }
+}
+
+void ggml_cuda_op_ssm_conv_fold(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_fold_args & p) {
+    GGML_ASSERT(p.nch % 128 == 0 && p.n_t >= 1 && p.n_t <= 32);
+    const dim3 blocks(p.n_s, p.nch/128, 1);
+    ssm_conv_fold_f32<<<blocks, 128, 0, ctx.stream()>>>(p);
+    CUDA_CHECK(cudaGetLastError());
+}

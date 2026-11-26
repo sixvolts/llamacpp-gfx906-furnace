@@ -1624,6 +1624,19 @@ struct ggml_backend_cuda_context {
     const ggml_cgraph * cur_cgraph = nullptr; // graph being evaluated (for ops that look at their neighbours)
     ggml_cuda_repack_route_cache repack_rc;
 
+    // a conv_store (CONCAT(a, b) and the CPY of its last columns to the state) deferred to the short convolution that
+    // reads the CONCAT, which then reads a and b itself (see ggml_cuda_try_fuse); cleared with the q8_1 cache
+    struct conv_store_pending_t {
+        const ggml_tensor * conv  = nullptr;
+        const ggml_tensor * a     = nullptr;
+        const ggml_tensor * b     = nullptr;
+        ggml_tensor       * cat   = nullptr;
+        ggml_tensor       * state = nullptr;
+        int64_t col0   = 0;
+        int64_t n_cols = 0;
+    };
+    std::vector<conv_store_pending_t> conv_store_pending;
+
     ~ggml_backend_cuda_context();
 
     cudaStream_t stream(int device, int stream) {

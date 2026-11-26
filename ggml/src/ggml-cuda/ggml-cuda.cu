@@ -7116,6 +7116,154 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+// the static short convolution at j (ggml_cuda_match_ssm_conv_resid, then the optional post ADD) that a fold
+// reading the CONCAT's sources a and b can replace: the output index, or -1
+static int ggml_cuda_conv_fold_match(const ggml_cgraph * cgraph, const int j, const ggml_tensor * a, const ggml_tensor * b,
+        const ggml_tensor * st, const ggml_tensor ** res, const ggml_tensor ** res2, int * l_scale) {
+    static const bool resid_off    = getenv("GGML_CUDA_NO_SSM_CONV_RESID_FUSION") != nullptr;
+    static const bool post_add_off = getenv("GGML_CUDA_NO_CONV_POST_ADD_FUSION") != nullptr;
+    const ggml_tensor * conv = cgraph->nodes[j];
+    const ggml_tensor * w    = conv->src[1];
+    const int64_t nch = conv->ne[0];
+    const int64_t n_t = conv->ne[1];
+    if (resid_off || conv->op != GGML_OP_SSM_CONV || w->ne[0] != 4 || n_t > 32 || nch % 128 != 0 || nch > INT32_MAX ||
+            w->type != GGML_TYPE_F32 || w->nb[0] != sizeof(float) || w->nb[1] != 4*sizeof(float) || !ggml_cuda_is_aligned(w, 16)) {
+        return -1;
+    }
+    // a: 3 contiguous history columns per channel; b: any strides; the state: 3 columns per channel, per sequence
+    if (a->ne[0] != 3 || a->ne[1] != nch || a->nb[0] != sizeof(float) || a->nb[1] != 3*sizeof(float) || a->nb[2] % sizeof(float) != 0 ||
+            b->ne[0] != n_t || b->ne[1] != nch || b->nb[0] % sizeof(float) != 0 || b->nb[1] % sizeof(float) != 0 ||
+            b->nb[2] % sizeof(float) != 0 || st->type != GGML_TYPE_F32 || st->nb[0] != sizeof(float) ||
+            ggml_nelements(st) != 3*nch*conv->ne[2] || st->ne[0] % (3*nch) != 0 || st->ne[2] != 1 || st->ne[3] != 1 ||
+            (st->ne[1] > 1 && st->ne[0] != 3*nch) || st->nb[1] % sizeof(float) != 0) {
+        return -1;
+    }
+    const int l = ggml_cuda_match_ssm_conv_resid(cgraph, j, res);
+    if (l < 0) {
+        return -1;
+    }
+    *l_scale = l;
+    const int l2 = post_add_off ? -1 : ggml_cuda_match_conv_post_add(cgraph, l, conv->src[0], w, nullptr, *res, res2);
+    if (l2 < 0) {
+        *res2 = nullptr;
+    }
+    const ggml_tensor * out = cgraph->nodes[l2 > 0 ? l2 : l];
+    // the state is written while the rest is read, the output while a and b are read
+    for (const ggml_tensor * t : { a, b, w, *res, *res2, out }) {
+        if (t && ggml_cuda_tensors_overlap(st, t)) {
+            return -1;
+        }
+    }
+    if (ggml_cuda_tensors_overlap(out, a) || ggml_cuda_tensors_overlap(out, b)) {
+        return -1;
+    }
+    return l2 > 0 ? l2 : l;
+}
+
+// Defers the conv_store matched at [.., last] (args) to the static short convolution that reads its CONCAT, when it
+// can take it over and nothing in between needs the CONCAT or the state; a and b stay allocated until that conv
+// (graph_optimize). The conv runs the fold (ggml_cuda_try_conv_fold) or, failing that, the conv_store first.
+static bool ggml_cuda_defer_conv_store(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, const int last,
+        const ggml_cuda_conv_store_args & args) {
+    static const bool off = getenv("GGML_CUDA_NO_CONV_STORE_FOLD") != nullptr;
+    constexpr int window = 64;
+    const ggml_tensor * cat = args.cat;
+    if (off || !ctx->stream_context().concurrent_events.empty() || ggml_cuda_tensor_use_count(cgraph, cat) != 2 ||
+            (cat->flags & GGML_TENSOR_FLAG_OUTPUT) || ctx->conv_store_pending.size() >= 8) {
+        return false;
+    }
+    const auto base = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
+    const ggml_tensor * st = args.state;
+    for (int k = last + 1; k < cgraph->n_nodes && k <= last + window; ++k) {
+        const ggml_tensor * t = cgraph->nodes[k];
+        if (t->op == GGML_OP_SSM_CONV && t->src[0] == cat) {
+            const ggml_tensor * res  = nullptr;
+            const ggml_tensor * res2 = nullptr;
+            int l_scale = -1;
+            // the last d_conv - 1 columns of the CONCAT go to the state
+            if (args.col0 != t->ne[1] || args.n_cols != 3 ||
+                    ggml_cuda_conv_fold_match(cgraph, k, args.a, args.b, st, &res, &res2, &l_scale) < 0) {
+                return false;
+            }
+            ctx->conv_store_pending.push_back({ t, args.a, args.b, args.cat, args.state, args.col0, args.n_cols });
+            return true;
+        }
+        // nothing in between may read the state or write into a, b or the state
+        for (int q = 0; q < GGML_MAX_SRC; ++q) {
+            if (t->src[q] && base(t->src[q]) == base(st)) {
+                return false;
+            }
+        }
+        if (!ggml_cuda_is_view_op(t->op) && (base(t) == base(args.a) || base(t) == base(args.b) || base(t) == base(st))) {
+            return false;
+        }
+    }
+    return false;
+}
+
+// the fold of the conv_store deferred to the SSM_CONV at i (ggml_cuda_op_ssm_conv_fold): the index of its last node,
+// or -1 (nothing deferred, or the fused conv does not apply now)
+static int ggml_cuda_try_conv_fold(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, const int i) {
+    auto & pend = ctx->conv_store_pending;
+    const ggml_tensor * conv = cgraph->nodes[i];
+    auto it = std::find_if(pend.begin(), pend.end(), [&](const auto & p) { return p.conv == conv; });
+    if (it == pend.end()) {
+        return -1;
+    }
+    const ggml_tensor * res  = nullptr;
+    const ggml_tensor * res2 = nullptr;
+    int l_scale = -1;
+    const int last = ggml_cuda_conv_fold_match(cgraph, i, it->a, it->b, it->state, &res, &res2, &l_scale);
+    if (last < 0) {
+        return -1;
+    }
+    const ggml_tensor * scl = cgraph->nodes[l_scale];
+    const ggml_tensor * a = it->a;
+    const ggml_tensor * b = it->b;
+    const ggml_tensor * st = it->state;
+    ggml_cuda_ssm_conv_fold_args p;
+    p.a     = (const float *) a->data;
+    p.b     = (const float *) b->data;
+    p.w     = (const float *) conv->src[1]->data;
+    p.res   = (const float *) res->data;
+    p.res2  = res2 ? (const float *) res2->data : nullptr;
+    p.dst   = (float *) cgraph->nodes[last]->data;
+    p.st    = (float *) st->data;
+    p.a_s1  = (int) (a->nb[1] / sizeof(float));
+    p.a_s2  = (int) (a->nb[2] / sizeof(float));
+    p.b_s0  = (int) (b->nb[0] / sizeof(float));
+    p.b_s1  = (int) (b->nb[1] / sizeof(float));
+    p.b_s2  = (int) (b->nb[2] / sizeof(float));
+    p.w_s1  = 4;
+    p.st_s  = st->ne[1] > 1 ? (int) (st->nb[1] / sizeof(float)) : (int) (3*conv->ne[0]);
+    p.nch   = (int) conv->ne[0];
+    p.n_t   = (int) conv->ne[1];
+    p.n_s   = (int) conv->ne[2];
+    p.scale = ggml_get_op_params_f32(scl, 0);
+    p.bias  = ggml_get_op_params_f32(scl, 1);
+    pend.erase(it);
+    ggml_cuda_op_ssm_conv_fold(*ctx, p);
+    return last;
+}
+
+// runs the conv_store deferred to conv, if any (before anything reads the CONCAT)
+static void ggml_cuda_flush_conv_store(ggml_backend_cuda_context * ctx, const ggml_tensor * conv) {
+    auto & pend = ctx->conv_store_pending;
+    auto it = std::find_if(pend.begin(), pend.end(), [&](const auto & p) { return p.conv == conv; });
+    if (it == pend.end()) {
+        return;
+    }
+    ggml_cuda_conv_store_args args;
+    args.a      = it->a;
+    args.b      = it->b;
+    args.cat    = it->cat;
+    args.state  = it->state;
+    args.col0   = it->col0;
+    args.n_cols = it->n_cols;
+    pend.erase(it);
+    ggml_cuda_op_conv_store(*ctx, args);
+}
+
     // SCALE -> SILU (qwen4exp hc mix)
     if (node->op == GGML_OP_SCALE && ggml_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY }) &&
             ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SILU && node->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(node->src[0]) &&
@@ -7387,6 +7535,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         ggml_cuda_conv_store_args args;
         const int last = ggml_cuda_match_conv_store(cgraph, i, args);
         if (last > 0) {
+            // the short convolution that reads the CONCAT may take it over (ggml_cuda_try_conv_fold)
+            if (ggml_cuda_defer_conv_store(cuda_ctx, cgraph, last, args)) {
+                return last - i;
+            }
             ggml_cuda_op_conv_store(*cuda_ctx, args);
             return last - i;
         }
@@ -7412,6 +7564,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             ggml_cuda_op_mix_prep(*cuda_ctx, args);
             return last - i;
         }
+    }
+
+    // a conv_store deferred to this SSM_CONV: fold it into the fused conv, or run it before anything reads the CONCAT
+    if (node->op == GGML_OP_SSM_CONV) {
+        const int last = ggml_cuda_try_conv_fold(cuda_ctx, cgraph, i);
+        if (last > 0) {
+            return last - i;
+        }
+        ggml_cuda_flush_conv_store(cuda_ctx, node);
     }
 
     static const bool dyn_conv_off = getenv("GGML_CUDA_NO_DYN_CONV_FUSION") != nullptr;
@@ -8922,6 +9083,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
     cuda_ctx->graph_gen++; // invalidates the repack routing cache
+    cuda_ctx->conv_store_pending.clear();
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -9121,6 +9283,14 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     i += 10;
                     continue;
                 }
+            }
+
+            // a conv_store deferred to its short convolution (ggml_cuda_defer_conv_store): the conv reads the CONCAT's
+            // sources, so they stay allocated until it runs
+            if (cgraph->nodes[i]->op == GGML_OP_SSM_CONV && cgraph->nodes[i]->src[0]->op == GGML_OP_CONCAT) {
+                ggml_tensor * cat = cgraph->nodes[i]->src[0];
+                params->add_alloc_dep(params->user_data, cat->src[0], cgraph->nodes[i]);
+                params->add_alloc_dep(params->user_data, cat->src[1], cgraph->nodes[i]);
             }
 
             // keep the view an elided CONT reads alive until the RMS_NORM+MUL output is written
