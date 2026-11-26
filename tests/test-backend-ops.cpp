@@ -15300,6 +15300,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
+    // inkling2 decode experts (NVFP4, 128 experts, 8 used): gate_up [2304 -> 2304] and down [1152 -> 2304]
+    for (int n : { 1, 3 }) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, false, 2304, n, 2304));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, false, 2304, n, 1152));
+    }
+
     // qwen4exp decode hc inject F32 matvec (10240 -> 4)
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 4, 1, 10240, {1, 1}, {1, 1}));
 
