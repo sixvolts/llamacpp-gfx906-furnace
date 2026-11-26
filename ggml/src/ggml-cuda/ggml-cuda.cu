@@ -7008,114 +7008,6 @@ static bool ggml_cuda_match_cont_rms_norm_mul(const ggml_cgraph * cgraph, const 
         ggml_cuda_is_aligned(x, 16) == ggml_cuda_is_aligned(cont, 16);
 }
 
-static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-
-    ggml_tensor * node = cgraph->nodes[i];
-
-    if (ggml_cuda_fusion_off_at(node)) {
-        return 0;
-    }
-
-    if (node->op == GGML_OP_CONCAT) {
-        const int n = ggml_cuda_try_conv_step_fusion(*cuda_ctx, cgraph, i);
-        if (n >= 0) {
-            return n;
-        }
-    }
-
-    if (node->op == GGML_OP_GET_ROWS) {
-        static const bool no_qsa_pool = getenv("GGML_CUDA_NO_QSA_POOL") != nullptr;
-        ggml_cuda_qsa_pool_match m;
-        if (!no_qsa_pool && ggml_cuda_match_qsa_pool(cgraph, i, m)) {
-            const int out_idx = i + m.n_nodes - 1;
-            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, m.n_nodes, &out_idx, 1)) {
-                ggml_cuda_op_qsa_pool_norm_rope(*cuda_ctx, node, m.r, m.scale, m.rms_norm, m.mul, m.rope);
-                return m.n_nodes - 1;
-            }
-        }
-    }
-
-    if (node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_F32 && node->src[0]->ne[0] == 128) {
-        static const bool no_qsa_score = getenv("GGML_CUDA_NO_QSA_SCORE") != nullptr;
-        ggml_cuda_qsa_score_match m;
-        if (!no_qsa_score && ggml_cuda_match_qsa_score(cgraph, i, m)) {
-            const int out_idx = i + m.n_nodes - 1;
-            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, m.n_nodes, &out_idx, 1)) {
-                // the cast is placed after MUL_MAT, when the keys and the query are already dead, so its
-                // buffer may sit on top of them: never run it ahead of the kernel that reads them.
-                // with no user besides the mask reshape it is not needed at all
-                const bool cpy_used = m.cpy != nullptr && ggml_node_get_use_count(cgraph, m.cpy_idx) > 1;
-                ggml_cuda_op_qsa_score(*cuda_ctx, m.keys, m.q, m.n_head, m.bias, m.cell_blk, m.mask, m.dst);
-                if (cpy_used) {
-                    ggml_cuda_cpy(*cuda_ctx, m.cpy->src[0], m.cpy->src[1]);
-                }
-                return m.n_nodes - 1;
-            }
-        }
-    }
-
-    // SIGMOID -> MUL -> ADD: b + a * sigmoid(g), g one value per row (shared-expert gate)
-    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID && i + 2 < cgraph->n_nodes) {
-        ggml_tensor * mul = cgraph->nodes[i + 1];
-        ggml_tensor * add = cgraph->nodes[i + 2];
-        const ggml_tensor * g = node->src[0];
-        if (mul->op == GGML_OP_MUL && add->op == GGML_OP_ADD &&
-                (mul->flags & GGML_TENSOR_FLAG_COMPUTE) && (add->flags & GGML_TENSOR_FLAG_COMPUTE) &&
-                (mul->src[0] == node || mul->src[1] == node) && (add->src[0] == mul || add->src[1] == mul) &&
-                ggml_node_has_n_uses(cgraph, i, 1) && ggml_node_has_n_uses(cgraph, i + 1, 1)) {
-            const ggml_tensor * a = mul->src[0] == node ? mul->src[1] : mul->src[0];
-            const ggml_tensor * b = add->src[0] == mul  ? add->src[1] : add->src[0];
-            const bool types = g->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
-                add->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32;
-            if (types && a != node && b != mul && g->ne[0] == 1 && ggml_is_contiguous(g) &&
-                    ggml_nrows(g) == ggml_nrows(add) && ggml_are_same_shape(a, add) && ggml_are_same_shape(b, add) &&
-                    ggml_are_same_shape(mul, add) && ggml_is_contiguous(a) && ggml_is_contiguous(b) &&
-                    ggml_is_contiguous(add) && ggml_cuda_fusion_inputs_ok(add, { a, b }, { g })) {
-                // the combine feeding a qwen4exp hc boundary (SIGMOID -> MUL -> ADD, MUL_MAT(hc inject), SCALE -> ..
-                // -> DSV4_HC_POST(ADD) -> RMS_NORM -> MUL): the inject matvec runs first (it does not read the
-                // combine), the combine and the boundary in one launch
-                static const bool no_hc_sma = getenv("GGML_CUDA_NO_HC_SMA_FUSION") != nullptr;
-                ggml_tensor * inj = i + 9 < cgraph->n_nodes ? cgraph->nodes[i + 3] : nullptr;
-                if (!no_hc_sma && inj != nullptr && ggml_node_has_n_uses(cgraph, i + 2, 1) && inj->op == GGML_OP_MUL_MAT &&
-                        (inj->flags & GGML_TENSOR_FLAG_COMPUTE) && inj->src[0] != add && inj->src[1] != add &&
-                        cgraph->nodes[i + 4]->src[0] == inj && cgraph->nodes[i + 7]->op == GGML_OP_DSV4_HC_POST &&
-                        cgraph->nodes[i + 7]->src[0] == add && cgraph->nodes[i + 7]->src[1] != add) {
-                    // checked first: once the inject ran, the fused launch must follow
-                    if (ggml_cuda_try_hc_post_norm(cuda_ctx, cgraph, i + 4, g, a, b, true) > 0 &&
-                            ggml_cuda_compute_forward(*cuda_ctx, inj)) {
-                        ggml_cuda_repack_xq_invalidate(*cuda_ctx, inj);
-                        const int n_hc = ggml_cuda_try_hc_post_norm(cuda_ctx, cgraph, i + 4, g, a, b);
-                        GGML_ASSERT(n_hc > 0);
-                        return 4 + n_hc;
-                    }
-                }
-                ggml_cuda_op_sigmoid_mul_add(*cuda_ctx, g, a, b, add);
-                return 2;
-            }
-        }
-    }
-
-    // SCALE -> SILU -> MUL_MAT(hc up) -> RESHAPE -> DSV4_HC_PRE (qwen4exp hc mix, one token)
-    if (node->op == GGML_OP_SCALE && i + 4 < cgraph->n_nodes) {
-        ggml_tensor * silu = cgraph->nodes[i + 1];
-        ggml_tensor * up   = cgraph->nodes[i + 2];
-        ggml_tensor * rs   = cgraph->nodes[i + 3];
-        ggml_tensor * pre  = cgraph->nodes[i + 4];
-        if (silu->op == GGML_OP_UNARY && ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU && silu->src[0] == node &&
-                up->op == GGML_OP_MUL_MAT && rs->op == GGML_OP_RESHAPE && rs->src[0] == up &&
-                pre->op == GGML_OP_DSV4_HC_PRE && pre->src[1] == rs &&
-                ggml_node_get_use_count(cgraph, i) == 1 && ggml_node_get_use_count(cgraph, i + 1) == 1 &&
-                ggml_node_get_use_count(cgraph, i + 2) == 1 && ggml_node_get_use_count(cgraph, i + 3) == 1 &&
-                (silu->flags & GGML_TENSOR_FLAG_COMPUTE) && (up->flags & GGML_TENSOR_FLAG_COMPUTE) &&
-                (pre->flags & GGML_TENSOR_FLAG_COMPUTE) && ggml_cuda_hc_up_pre_ok(node, silu, up, pre)) {
-            const int out_idx = i + 4;
-            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 5, &out_idx, 1)) {
-                ggml_cuda_hc_up_pre(*cuda_ctx, node, up, pre, ggml_cuda_repack_xq_emit_target(*cuda_ctx, cgraph, pre));
-                return 4;
-            }
-        }
-    }
-
 // the static short convolution at j (ggml_cuda_match_ssm_conv_resid, then the optional post ADD) that a fold
 // reading the CONCAT's sources a and b can replace: the output index, or -1
 static int ggml_cuda_conv_fold_match(const ggml_cgraph * cgraph, const int j, const ggml_tensor * a, const ggml_tensor * b,
@@ -7272,6 +7164,114 @@ static void ggml_cuda_flush_conv_store(ggml_backend_cuda_context * ctx, const gg
     pend.erase(it);
     ggml_cuda_op_conv_store(*ctx, args);
 }
+
+static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+
+    ggml_tensor * node = cgraph->nodes[i];
+
+    if (ggml_cuda_fusion_off_at(node)) {
+        return 0;
+    }
+
+    if (node->op == GGML_OP_CONCAT) {
+        const int n = ggml_cuda_try_conv_step_fusion(*cuda_ctx, cgraph, i);
+        if (n >= 0) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_GET_ROWS) {
+        static const bool no_qsa_pool = getenv("GGML_CUDA_NO_QSA_POOL") != nullptr;
+        ggml_cuda_qsa_pool_match m;
+        if (!no_qsa_pool && ggml_cuda_match_qsa_pool(cgraph, i, m)) {
+            const int out_idx = i + m.n_nodes - 1;
+            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, m.n_nodes, &out_idx, 1)) {
+                ggml_cuda_op_qsa_pool_norm_rope(*cuda_ctx, node, m.r, m.scale, m.rms_norm, m.mul, m.rope);
+                return m.n_nodes - 1;
+            }
+        }
+    }
+
+    if (node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_F32 && node->src[0]->ne[0] == 128) {
+        static const bool no_qsa_score = getenv("GGML_CUDA_NO_QSA_SCORE") != nullptr;
+        ggml_cuda_qsa_score_match m;
+        if (!no_qsa_score && ggml_cuda_match_qsa_score(cgraph, i, m)) {
+            const int out_idx = i + m.n_nodes - 1;
+            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, m.n_nodes, &out_idx, 1)) {
+                // the cast is placed after MUL_MAT, when the keys and the query are already dead, so its
+                // buffer may sit on top of them: never run it ahead of the kernel that reads them.
+                // with no user besides the mask reshape it is not needed at all
+                const bool cpy_used = m.cpy != nullptr && ggml_node_get_use_count(cgraph, m.cpy_idx) > 1;
+                ggml_cuda_op_qsa_score(*cuda_ctx, m.keys, m.q, m.n_head, m.bias, m.cell_blk, m.mask, m.dst);
+                if (cpy_used) {
+                    ggml_cuda_cpy(*cuda_ctx, m.cpy->src[0], m.cpy->src[1]);
+                }
+                return m.n_nodes - 1;
+            }
+        }
+    }
+
+    // SIGMOID -> MUL -> ADD: b + a * sigmoid(g), g one value per row (shared-expert gate)
+    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID && i + 2 < cgraph->n_nodes) {
+        ggml_tensor * mul = cgraph->nodes[i + 1];
+        ggml_tensor * add = cgraph->nodes[i + 2];
+        const ggml_tensor * g = node->src[0];
+        if (mul->op == GGML_OP_MUL && add->op == GGML_OP_ADD &&
+                (mul->flags & GGML_TENSOR_FLAG_COMPUTE) && (add->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                (mul->src[0] == node || mul->src[1] == node) && (add->src[0] == mul || add->src[1] == mul) &&
+                ggml_node_has_n_uses(cgraph, i, 1) && ggml_node_has_n_uses(cgraph, i + 1, 1)) {
+            const ggml_tensor * a = mul->src[0] == node ? mul->src[1] : mul->src[0];
+            const ggml_tensor * b = add->src[0] == mul  ? add->src[1] : add->src[0];
+            const bool types = g->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
+                add->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32;
+            if (types && a != node && b != mul && g->ne[0] == 1 && ggml_is_contiguous(g) &&
+                    ggml_nrows(g) == ggml_nrows(add) && ggml_are_same_shape(a, add) && ggml_are_same_shape(b, add) &&
+                    ggml_are_same_shape(mul, add) && ggml_is_contiguous(a) && ggml_is_contiguous(b) &&
+                    ggml_is_contiguous(add) && ggml_cuda_fusion_inputs_ok(add, { a, b }, { g })) {
+                // the combine feeding a qwen4exp hc boundary (SIGMOID -> MUL -> ADD, MUL_MAT(hc inject), SCALE -> ..
+                // -> DSV4_HC_POST(ADD) -> RMS_NORM -> MUL): the inject matvec runs first (it does not read the
+                // combine), the combine and the boundary in one launch
+                static const bool no_hc_sma = getenv("GGML_CUDA_NO_HC_SMA_FUSION") != nullptr;
+                ggml_tensor * inj = i + 9 < cgraph->n_nodes ? cgraph->nodes[i + 3] : nullptr;
+                if (!no_hc_sma && inj != nullptr && ggml_node_has_n_uses(cgraph, i + 2, 1) && inj->op == GGML_OP_MUL_MAT &&
+                        (inj->flags & GGML_TENSOR_FLAG_COMPUTE) && inj->src[0] != add && inj->src[1] != add &&
+                        cgraph->nodes[i + 4]->src[0] == inj && cgraph->nodes[i + 7]->op == GGML_OP_DSV4_HC_POST &&
+                        cgraph->nodes[i + 7]->src[0] == add && cgraph->nodes[i + 7]->src[1] != add) {
+                    // checked first: once the inject ran, the fused launch must follow
+                    if (ggml_cuda_try_hc_post_norm(cuda_ctx, cgraph, i + 4, g, a, b, true) > 0 &&
+                            ggml_cuda_compute_forward(*cuda_ctx, inj)) {
+                        ggml_cuda_repack_xq_invalidate(*cuda_ctx, inj);
+                        const int n_hc = ggml_cuda_try_hc_post_norm(cuda_ctx, cgraph, i + 4, g, a, b);
+                        GGML_ASSERT(n_hc > 0);
+                        return 4 + n_hc;
+                    }
+                }
+                ggml_cuda_op_sigmoid_mul_add(*cuda_ctx, g, a, b, add);
+                return 2;
+            }
+        }
+    }
+
+    // SCALE -> SILU -> MUL_MAT(hc up) -> RESHAPE -> DSV4_HC_PRE (qwen4exp hc mix, one token)
+    if (node->op == GGML_OP_SCALE && i + 4 < cgraph->n_nodes) {
+        ggml_tensor * silu = cgraph->nodes[i + 1];
+        ggml_tensor * up   = cgraph->nodes[i + 2];
+        ggml_tensor * rs   = cgraph->nodes[i + 3];
+        ggml_tensor * pre  = cgraph->nodes[i + 4];
+        if (silu->op == GGML_OP_UNARY && ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU && silu->src[0] == node &&
+                up->op == GGML_OP_MUL_MAT && rs->op == GGML_OP_RESHAPE && rs->src[0] == up &&
+                pre->op == GGML_OP_DSV4_HC_PRE && pre->src[1] == rs &&
+                ggml_node_get_use_count(cgraph, i) == 1 && ggml_node_get_use_count(cgraph, i + 1) == 1 &&
+                ggml_node_get_use_count(cgraph, i + 2) == 1 && ggml_node_get_use_count(cgraph, i + 3) == 1 &&
+                (silu->flags & GGML_TENSOR_FLAG_COMPUTE) && (up->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                (pre->flags & GGML_TENSOR_FLAG_COMPUTE) && ggml_cuda_hc_up_pre_ok(node, silu, up, pre)) {
+            const int out_idx = i + 4;
+            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 5, &out_idx, 1)) {
+                ggml_cuda_hc_up_pre(*cuda_ctx, node, up, pre, ggml_cuda_repack_xq_emit_target(*cuda_ctx, cgraph, pre));
+                return 4;
+            }
+        }
+    }
 
     // SCALE -> SILU (qwen4exp hc mix)
     if (node->op == GGML_OP_SCALE && ggml_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY }) &&
