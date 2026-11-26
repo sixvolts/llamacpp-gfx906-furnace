@@ -21,4 +21,7 @@ struct ggml_cuda_rel_bias_args {
 
 #define GGML_CUDA_REL_BIAS_GEMM_K 16
 
+// the launch limits of the kernels: a matched chain outside them is left unfused
+bool ggml_cuda_rel_bias_supported(const ggml_cuda_rel_bias_args & args);
+
 void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_cuda_rel_bias_args & args);

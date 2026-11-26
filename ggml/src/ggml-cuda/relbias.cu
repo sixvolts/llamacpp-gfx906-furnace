@@ -176,7 +176,7 @@ static void rel_bias_gemm_launch(ggml_backend_cuda_context & ctx, const ggml_cud
     const int n_kv   = dst->ne[0];
     const int n_tq   = dst->ne[1];
     const int block  = 256;
-    GGML_ASSERT(n_tok <= 65535 && n_head <= 65535 && a.n_fill <= block);
+    GGML_ASSERT(ggml_cuda_rel_bias_supported(a) && a.n_fill <= block);
     // split the kv range when there are few (head, token) blocks, so that decode still fills the GPU
     const int n_ht    = n_head*n_tok;
     const int n_chunk = std::max(1, std::min((n_kv + 511)/512, (256 + n_ht - 1)/n_ht));
@@ -218,14 +218,13 @@ static void rel_bias_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_rel
         }
         return;
     }
-    GGML_ASSERT(k <= UINT32_MAX && a.n_fill <= k);
+    GGML_ASSERT(ggml_cuda_rel_bias_supported(a));
     const int block = 256;
     // the vector path: f16 output, rows of a multiple of 8, aligned pos rows and mask rows
     if constexpr (std::is_same_v<T_dst, half>) {
         const int64_t n0 = dst->ne[0];
         const bool vec = n0 % 8 == 0 && a.pos->nb[0] == sizeof(int32_t) && a.pos->nb[1] % 16 == 0 && ((uintptr_t) a.pos->data % 16) == 0 &&
-            a.mask->nb[1] % 16 == 0 && a.mask->nb[3] % 16 == 0 && ((uintptr_t) a.mask->data % 16) == 0 && ((uintptr_t) out % 16) == 0 &&
-            (k/8) <= UINT32_MAX;
+            a.mask->nb[1] % 16 == 0 && a.mask->nb[3] % 16 == 0 && ((uintptr_t) a.mask->data % 16) == 0 && ((uintptr_t) out % 16) == 0;
         if (vec) {
             const int64_t k8 = k/8;
             const int64_t nthr = std::max<int64_t>(k8, a.n_fill);
@@ -258,6 +257,16 @@ static void rel_bias_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_rel
     if (a.via_scratch) {
         CUDA_CHECK(cudaMemcpyAsync(dst->data, out, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, ctx.stream()));
     }
+}
+
+bool ggml_cuda_rel_bias_supported(const ggml_cuda_rel_bias_args & a) {
+    if (a.gemm_w) {
+        // grid y/z, and the fill written by the first block
+        return a.table->ne[1] <= 65535 && a.table->ne[2] <= 65535 && a.n_fill <= 256;
+    }
+    // the flat kernels index elements through fastdiv, which is exact below 2^31
+    const int64_t k = ggml_nelements(a.dst);
+    return k <= INT32_MAX && a.n_fill <= k;
 }
 
 void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_cuda_rel_bias_args & a_in) {

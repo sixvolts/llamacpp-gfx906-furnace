@@ -6808,9 +6808,22 @@ static int ggml_cuda_match_rel_bias(const ggml_cgraph * cgraph, int i, ggml_cuda
     return last;
 }
 
+// a model weight: never written or reused by the graph
+static bool ggml_cuda_is_weight(const ggml_tensor * t) {
+    return t->op == GGML_OP_NONE && t->view_src == nullptr && t->buffer != nullptr &&
+        ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+}
+
+// the table shapes the fold was checked bit for bit against rocBLAS on (gfx1030: sequential fma over k): Inkling-2's
+// 1025 distances and 24 heads, up to 2048 tokens. Other shapes may get another rocBLAS kernel and summation order.
+#define GGML_CUDA_REL_BIAS_GEMM_N_DIST 1025
+#define GGML_CUDA_REL_BIAS_GEMM_N_HEAD 24
+#define GGML_CUDA_REL_BIAS_GEMM_MAX_T  2048
+
 // PAD(w, one zero row at the end of dim 1) -> MUL_MAT(pad, r) = the rel bias table, read only by the rel bias
-// chain at i + 2 (ggml_cuda_match_rel_bias). Structural checks only (the reorder of ggml_cuda_rel_bias_gemm_reorder
-// uses it before allocation). The fold reproduces the rocBLAS F32 GEMM, so only where the MUL_MAT takes it on RDNA2.
+// chain at i + 2 (ggml_cuda_match_rel_bias). Structural checks only, independent of the batch: the reorder of
+// ggml_cuda_rel_bias_gemm_reorder uses it before allocation, the token count is checked at fusion time.
+// The fold reproduces the rocBLAS F32 GEMM, so only where the MUL_MAT takes it on RDNA2.
 static bool ggml_cuda_match_rel_bias_gemm(const ggml_cgraph * cgraph, const int i, const int cc, const int warp_size) {
     if (i + 2 >= cgraph->n_nodes || !GGML_CUDA_CC_IS_RDNA2(cc)) {
         return false;
@@ -6826,13 +6839,29 @@ static bool ggml_cuda_match_rel_bias_gemm(const ggml_cgraph * cgraph, const int 
     const int64_t K = GGML_CUDA_REL_BIAS_GEMM_K;
     if (pp[0] != 0 || pp[1] != 0 || pp[2] != 0 || pp[3] != 1 || pp[4] != 0 || pp[5] != 0 || pp[6] != 0 || pp[7] != 0 || pp[8] != 0 ||
             w->type != GGML_TYPE_F32 || pad->type != GGML_TYPE_F32 || r->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
-            w->ne[0] != K || w->nb[0] != sizeof(float) || w->ne[2] != 1 || w->ne[3] != 1 || w->ne[1] >= 12*1024 ||
+            w->ne[0] != K || w->nb[0] != sizeof(float) || w->ne[2] != 1 || w->ne[3] != 1 || !ggml_cuda_is_weight(w) ||
+            w->ne[1] + 1 != GGML_CUDA_REL_BIAS_GEMM_N_DIST || r->ne[1] != GGML_CUDA_REL_BIAS_GEMM_N_HEAD ||
             r->ne[0] != K || r->nb[0] != sizeof(float) || r->ne[3] != 1 ||
             mm->ne[0] != w->ne[1] + 1 || mm->ne[1] != r->ne[1] || mm->ne[2] != r->ne[2] || mm->ne[3] != 1 || !ggml_is_contiguous(mm)) {
         return false;
     }
     if (ggml_cuda_tensor_use_count(cgraph, pad) != 1 || ggml_cuda_tensor_use_count(cgraph, mm) != 1 ||
             (pad->flags & GGML_TENSOR_FLAG_OUTPUT) || (mm->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    // cuBLAS in F32 only: GGML_CUDA_CUBLAS_COMPUTE_TYPE can force an F32 src0 to F16/BF16 compute
+    static const bool cublas_f32 = [] {
+        const char * env = getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
+        if (env == nullptr) {
+            return true;
+        }
+        std::string v = env;
+        for (char & c : v) {
+            c = std::tolower(c);
+        }
+        return v == "f32" || v == "fp32" || v == "auto";
+    }();
+    if (!cublas_f32) {
         return false;
     }
     // the dispatch of ggml_cuda_mul_mat for F32 src0: MMVF, MMF or cuBLAS (the quantized paths do not apply)
@@ -6874,6 +6903,21 @@ static void ggml_cuda_rel_bias_gemm_reorder(ggml_cgraph * cgraph, ggml_backend_g
             }
         }
         if (ip < 0 || im < 0 || ip > im) {
+            continue;
+        }
+        // nothing the moved nodes are taken past may write into what they read: r for the MUL_MAT (moved past
+        // ]im, j[), w for the PAD (moved past ]ip, j[)
+        const ggml_tensor * r_base = mm->src[1]->view_src ? mm->src[1]->view_src : mm->src[1];
+        const ggml_tensor * w_base = pad->src[0]->view_src ? pad->src[0]->view_src : pad->src[0];
+        bool clash = false;
+        for (int k = ip + 1; k < j && !clash; ++k) {
+            const ggml_tensor * t = cgraph->nodes[k];
+            const ggml_tensor * t_base = t->view_src ? t->view_src : t;
+            const bool is_view = t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE ||
+                t->op == GGML_OP_TRANSPOSE;
+            clash = !is_view && ((k > im && t_base == r_base) || (t != mm && t_base == w_base));
+        }
+        if (clash) {
             continue;
         }
         std::rotate(cgraph->nodes + im, cgraph->nodes + im + 1, cgraph->nodes + j);     // mm at j - 1
@@ -7295,18 +7339,20 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const ggml_tensor * mm = cgraph->nodes[i + 1];
         ggml_cuda_rel_bias_args args;
         const int last = ggml_cuda_match_rel_bias(cgraph, i + 2, args, mm->src[1]);
-        if (last > 0 && args.table == mm) {
+        if (last > 0 && args.table == mm && mm->ne[2] <= GGML_CUDA_REL_BIAS_GEMM_MAX_T) {
             args.gemm_w = node->src[0];
             args.gemm_r = mm->src[1];
-            ggml_cuda_op_rel_bias(*cuda_ctx, args);
-            return last - i;
+            if (ggml_cuda_rel_bias_supported(args)) {
+                ggml_cuda_op_rel_bias(*cuda_ctx, args);
+                return last - i;
+            }
         }
     }
 
     if (!rel_bias_off && node->op == GGML_OP_SUB) {
         ggml_cuda_rel_bias_args args;
         const int last = ggml_cuda_match_rel_bias(cgraph, i, args);
-        if (last > 0) {
+        if (last > 0 && ggml_cuda_rel_bias_supported(args)) {
             ggml_cuda_op_rel_bias(*cuda_ctx, args);
             return last - i;
         }
@@ -9072,7 +9118,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                         params->add_alloc_dep(params->user_data, match.expert_scale->src[1], match.dst);
                         // and the scales under its REPEAT, when they are computed (weights are never reused)
                         const ggml_tensor * rep = match.expert_scale->src[0];
-                        if (rep->op == GGML_OP_REPEAT && rep->src[0]->data == nullptr) {
+                        if (rep->op == GGML_OP_REPEAT && !ggml_cuda_is_weight(rep->src[0])) {
                             params->add_alloc_dep(params->user_data, rep->src[0], match.dst);
                         }
                     }

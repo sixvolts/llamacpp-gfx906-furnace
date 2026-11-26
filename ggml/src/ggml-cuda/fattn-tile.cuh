@@ -815,16 +815,18 @@ static __global__ void flash_attn_tile(
                             const int32_t nb31, const int64_t nb32, const int64_t nb33) {
     // For K/V of 1024+ rows, dispatch with the heads fastest: the blocks running together then read the same K/V rows,
     // which a KV cache interleaves by head (page and cache locality; 7x on RDNA2 at 16k). Short K/V keep the
-    // native order. Only the order changes, each block computes exactly as before.
+    // native order. Only the order changes, each block computes exactly as before. Measured on RDNA2 only.
     int bidx_x = blockIdx.x;
     int bidx_y = blockIdx.y;
     int bidx_z = blockIdx.z;
+#ifdef RDNA2
     if (ne11 >= 1024) {
         const uint32_t bid_lin = blockIdx.x + gridDim.x*(blockIdx.y + gridDim.y*blockIdx.z);
         bidx_z = bid_lin % gridDim.z;
         bidx_x = (bid_lin / gridDim.z) % gridDim.x;
         bidx_y = (bid_lin / gridDim.z) / gridDim.x;
     }
+#endif // RDNA2
 #ifdef FLASH_ATTN_AVAILABLE
     const char * GGML_CUDA_RESTRICT Q        = Q_ptr;
     const char * GGML_CUDA_RESTRICT K        = K_ptr;
