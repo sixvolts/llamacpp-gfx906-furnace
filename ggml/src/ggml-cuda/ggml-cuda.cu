@@ -7167,16 +7167,24 @@ static bool ggml_cuda_defer_conv_store(ggml_backend_cuda_context * ctx, const gg
         const ggml_cuda_conv_store_args & args) {
     static const bool off = getenv("GGML_CUDA_NO_CONV_STORE_FOLD") != nullptr;
     constexpr int window = 64;
-    const ggml_tensor * cat = args.cat;
+    const ggml_tensor * cat  = args.cat;
+    const ggml_tensor * last_cols = args.state->src[0]; // the copied view of cat, which then is never written
     if (off || !ctx->stream_context().concurrent_events.empty() || ggml_cuda_tensor_use_count(cgraph, cat) != 2 ||
-            (cat->flags & GGML_TENSOR_FLAG_OUTPUT) || ctx->conv_store_pending.size() >= 8) {
+            (cat->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_cuda_tensor_use_count(cgraph, last_cols) != 1 ||
+            (last_cols->flags & GGML_TENSOR_FLAG_OUTPUT) || ctx->conv_store_pending.size() >= 8) {
         return false;
     }
     const auto base = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
     const ggml_tensor * st = args.state;
     for (int k = last + 1; k < cgraph->n_nodes && k <= last + window; ++k) {
         const ggml_tensor * t = cgraph->nodes[k];
+        if (t->op == GGML_OP_NONE) {
+            continue;
+        }
         if (t->op == GGML_OP_SSM_CONV && t->src[0] == cat) {
+            if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                return false;
+            }
             const ggml_tensor * res  = nullptr;
             const ggml_tensor * res2 = nullptr;
             int l_scale = -1;
@@ -7194,7 +7202,8 @@ static bool ggml_cuda_defer_conv_store(ggml_backend_cuda_context * ctx, const gg
                 return false;
             }
         }
-        if (!ggml_cuda_is_view_op(t->op) && (base(t) == base(args.a) || base(t) == base(args.b) || base(t) == base(st))) {
+        if (!ggml_cuda_is_view_op(t->op) && (base(t) == base(args.a) || base(t) == base(args.b) || base(t) == base(st) ||
+                ggml_cuda_tensors_overlap(t, args.a) || ggml_cuda_tensors_overlap(t, args.b) || ggml_cuda_tensors_overlap(t, st))) {
             return false;
         }
     }
@@ -9028,6 +9037,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                }
             }
         }
+        // every conv_store deferred to a later conv (ggml_cuda_defer_conv_store) ran with it
+        GGML_ASSERT(cuda_ctx->conv_store_pending.empty());
 
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
@@ -9285,9 +9296,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 }
             }
 
-            // a conv_store deferred to its short convolution (ggml_cuda_defer_conv_store): the conv reads the CONCAT's
-            // sources, so they stay allocated until it runs
-            if (cgraph->nodes[i]->op == GGML_OP_SSM_CONV && cgraph->nodes[i]->src[0]->op == GGML_OP_CONCAT) {
+            // a conv_store deferred to its short convolution (ggml_cuda_defer_conv_store): the fold reads the CONCAT's
+            // sources, so they stay allocated until the conv. Not until its output: b is a view of the residual, which
+            // the output then could not replace, and the output would land on the CONCAT the resid fusion reads
+            if (cgraph->nodes[i]->op == GGML_OP_SSM_CONV && cgraph->nodes[i]->src[0]->op == GGML_OP_CONCAT &&
+                    cgraph->nodes[i]->src[1]->ne[0] == 4 && cgraph->nodes[i]->ne[1] <= 32) {
                 ggml_tensor * cat = cgraph->nodes[i]->src[0];
                 params->add_alloc_dep(params->user_data, cat->src[0], cgraph->nodes[i]);
                 params->add_alloc_dep(params->user_data, cat->src[1], cgraph->nodes[i]);

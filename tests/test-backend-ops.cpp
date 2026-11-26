@@ -4697,7 +4697,8 @@ struct test_conv_store : public test_case {
 
 // the conv state store (CONCAT + CPY of its last columns to the state) followed by the static short convolution
 // that reads the CONCAT: SSM_CONV -> ADD(res, .) -> SCALE [-> ADD(res2, .)]; the CUDA backend folds the store
-// into the convolution. The state is checked through a sum after the convolution
+// into the convolution. The output and the state are checked through sums weighted by random inputs (any
+// misplaced value changes them), the state's after the convolution
 struct test_conv_fold : public test_case {
     const int64_t n_ch;
     const int64_t n_tokens;
@@ -4740,7 +4741,9 @@ struct test_conv_fold : public test_case {
         if (post_add) {
             out = ggml_add(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_ch, n_tokens*n_seqs), out);
         }
-        out = ggml_add(ctx, ggml_sum(ctx, out), ggml_sum(ctx, ggml_scale(ctx, st, 1.0f)));
+        ggml_tensor * w_out = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_ch, n_tokens*n_seqs);
+        ggml_tensor * w_st  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_past*n_ch, n_seqs);
+        out = ggml_add(ctx, ggml_sum(ctx, ggml_mul(ctx, out, w_out)), ggml_sum(ctx, ggml_mul(ctx, ggml_scale(ctx, st, 1.0f), w_st)));
         ggml_set_name(out, "out");
         return out;
     }
@@ -4765,6 +4768,10 @@ struct test_ctl_prep : public test_case {
 
     test_ctl_prep(int64_t n_embd = 2304, int64_t n_tokens = 1, int form = 0)
         : n_embd(n_embd), n_tokens(n_tokens), form(form) {}
+
+    // the F32 gate matmul is summed into every output element: its rounding differs between backends (BLAS vs CPU)
+    // and, with random inputs, now and then exceeds the default tolerance
+    double max_nmse_err() override { return 5e-4; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * msgs  = ggml_scale(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 4, n_tokens), 1.0f);
@@ -13105,15 +13112,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_l2_clip({ 128, 8, n_tok, 1 }, false, false, 0.5f)); // every row clipped
     }
-    for (int64_t n_tok : {1, 5, 64}) {
-        test_cases.emplace_back(new test_situ({ 1152, 8, n_tok }));
-        if (n_tok <= 32) {
-            for (int64_t n_ch : { 128, 1024, 2304 }) {
-                test_cases.emplace_back(new test_conv_fold(n_ch, n_tok, 1, false));
-                test_cases.emplace_back(new test_conv_fold(n_ch, n_tok, 1, true));
-                test_cases.emplace_back(new test_conv_fold(n_ch, n_tok, 2, false));
+    for (int64_t n_tok : {1, 2, 3, 4, 32}) {
+        for (int64_t n_ch : { 128, 2304 }) {
+            for (int64_t n_seqs : { 1, 2, 3 }) {
+                test_cases.emplace_back(new test_conv_fold(n_ch, n_tok, n_seqs, false));
+                test_cases.emplace_back(new test_conv_fold(n_ch, n_tok, n_seqs, true));
             }
         }
+    }
+    for (int64_t n_tok : {1, 5, 64}) {
+        test_cases.emplace_back(new test_situ({ 1152, 8, n_tok }));
         test_cases.emplace_back(new test_situ({ 100, 3, n_tok }, 2.0f, 7.0f));
     }
     for (int64_t n_tok : {1, 4, 33}) {
