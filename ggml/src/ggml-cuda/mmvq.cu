@@ -1194,7 +1194,7 @@ static void mul_mat_vec_q_moe_launch(
     }
 }
 
-// GCN NVFP4 matvec for short rows (one column, no gate): L lanes per row, 64/L rows per wave, each lane takes
+// GCN NVFP4 matvec for short rows (one column, no gate or bias, optional per-expert scale): L lanes per row, 64/L rows per wave, each lane takes
 // whole blocks. The row-shared kernel leaves most lanes idle on its last K pass and needs one memory round trip
 // per pass, which bound the 18-36 block expert rows on gfx906.
 template <int L, bool has_fusion>
@@ -1239,23 +1239,16 @@ static __global__ void mul_mat_vec_nvfp4_gcn(
     }
     sum = warp_reduce_sum<L>(sum);
 
-    // the scale and bias are read only now: a load ahead of the K loop delays its first weight load
+    // the scale is read only now: a load ahead of the K loop delays its first weight load
     float scale = 1.0f;
-    float bias  = 0.0f;
     if constexpr (has_fusion) {
         if (valid && j == 0) {
-            if (fusion.x_scale) {
-                scale = ((const float *) fusion.x_scale)[ids ? channel_x : 0];
-            }
-            if (fusion.x_bias) {
-                const uint32_t channel_bias = ids ? channel_x : channel_dst;
-                bias = ((const float *) fusion.x_bias)[sample_dst*stride_sample_dst + channel_bias*stride_channel_dst + row];
-            }
+            scale = ((const float *) fusion.x_scale)[ids ? channel_x : 0];
         }
     }
 
     if (valid && j == 0) {
-        dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row] = sum*scale + bias;
+        dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row] = sum*scale;
     }
 }
 
@@ -1389,10 +1382,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
         // GGML_CUDA_NO_NVFP4_GCN_LG=1: short NVFP4 rows on GCN stay on the row-shared kernel
         static const bool lg_off = getenv("GGML_CUDA_NO_NVFP4_GCN_LG") != nullptr;
         if (ncols_dst == 1 && table_id == MMVQ_PARAMETERS_GCN && !lg_off && fusion.gate == nullptr &&
-                fusion.shared_up == nullptr && blocks_per_row_x <= 72) {
+                fusion.x_bias == nullptr && fusion.shared_up == nullptr && blocks_per_row_x <= 72) {
             const int L = blocks_per_row_x >= 32 ? 16 : blocks_per_row_x >= 16 ? 8 : 4;
-            const bool has_fusion = fusion.x_bias != nullptr || fusion.x_scale != nullptr;
-            if (has_fusion) {
+            if (fusion.x_scale != nullptr) {
                 mul_mat_vec_nvfp4_gcn_launch<true>(L, vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd,
                     stride_row_x, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
                     stride_sample_x, stride_sample_y, stride_sample_dst, nchannels_dst, nsamples_dst, stream);
