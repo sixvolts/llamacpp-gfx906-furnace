@@ -1194,7 +1194,7 @@ static void mul_mat_vec_q_moe_launch(
     }
 }
 
-// GCN NVFP4 matvec for short rows (one column, no gate or bias, optional per-expert scale): L lanes per row, 64/L rows per wave, each lane takes
+// GCN NVFP4 matvec for short rows (one column, or one per token with ids; no gate or bias, optional per-expert scale): L lanes per row, 64/L rows per wave, each lane takes
 // whole blocks. The row-shared kernel leaves most lanes idle on its last K pass and needs one memory round trip
 // per pass, which bound the 18-36 block expert rows on gfx906.
 template <int L, bool has_fusion>
@@ -1205,7 +1205,8 @@ static __global__ void mul_mat_vec_nvfp4_gcn(
         const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y, const uint32_t stride_row_x,
         const uint3 channel_ratio, const uint32_t stride_channel_x, const uint32_t stride_channel_y,
         const uint32_t stride_channel_dst, const uint3 sample_ratio, const uint32_t stride_sample_x,
-        const uint32_t stride_sample_y, const uint32_t stride_sample_dst) {
+        const uint32_t stride_sample_y, const uint32_t stride_sample_dst, const uint32_t stride_col_y,
+        const uint32_t stride_col_dst, const uint32_t ids_stride) {
     constexpr int R  = 64 / L;
     constexpr int NI = 3;
     const int      j     = threadIdx.x % L;
@@ -1213,16 +1214,18 @@ static __global__ void mul_mat_vec_nvfp4_gcn(
     const bool     valid = row < nrows_x;
     const int      bpr   = ncols_x / QK_NVFP4;
 
+    // with ids, z is the token (each token picks its own experts), else the sample
     const uint32_t channel_dst = blockIdx.y;
-    const uint32_t sample_dst  = blockIdx.z;
+    const uint32_t token       = ids ? blockIdx.z : 0;
+    const uint32_t sample_dst  = ids ? 0 : blockIdx.z;
     ggml_cuda_pdl_sync();
-    const uint32_t channel_x = ids ? ids[channel_dst] : fastdiv(channel_dst, channel_ratio);
+    const uint32_t channel_x = ids ? ids[channel_dst + token*ids_stride] : fastdiv(channel_dst, channel_ratio);
     const uint32_t channel_y = ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     const uint32_t sample_x  = fastdiv(sample_dst, sample_ratio);
 
     float sum = 0.0f;
     if (valid) {
-        const block_q8_1 * y = (const block_q8_1 *) vy + sample_dst*stride_sample_y + channel_y*stride_channel_y;
+        const block_q8_1 * y = (const block_q8_1 *) vy + sample_dst*stride_sample_y + channel_y*stride_channel_y + token*stride_col_y;
         const int kbx0 = sample_x*stride_sample_x + channel_x*stride_channel_x + row*stride_row_x;
         // fixed-length passes without a remainder loop: the 2-3 blocks per lane of the expert rows otherwise run
         // in the compiler's remainder loop, which waits on each load before issuing the next
@@ -1248,7 +1251,7 @@ static __global__ void mul_mat_vec_nvfp4_gcn(
     }
 
     if (valid && j == 0) {
-        dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row] = sum*scale;
+        dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + token*stride_col_dst + row] = sum*scale;
     }
 }
 
@@ -1258,7 +1261,8 @@ static void mul_mat_vec_nvfp4_gcn_launch(
         float * dst, const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y, const uint32_t stride_row_x,
         const uint3 channel_ratio, const uint32_t stride_channel_x, const uint32_t stride_channel_y,
         const uint32_t stride_channel_dst, const uint3 sample_ratio, const uint32_t stride_sample_x,
-        const uint32_t stride_sample_y, const uint32_t stride_sample_dst, const int nchannels_dst, const int nsamples_dst,
+        const uint32_t stride_sample_y, const uint32_t stride_sample_dst, const uint32_t stride_col_y,
+        const uint32_t stride_col_dst, const uint32_t ids_stride, const int nchannels_dst, const int nsamples_dst,
         cudaStream_t stream) {
     const dim3 block_dims(64, 1, 1);
 #define MMVQ_NVFP4_GCN_CASE(c_L)                                                                                   \
@@ -1266,7 +1270,8 @@ static void mul_mat_vec_nvfp4_gcn_launch(
         const dim3 block_nums((nrows_x + 64/c_L - 1) / (64/c_L), nchannels_dst, nsamples_dst);                     \
         mul_mat_vec_nvfp4_gcn<c_L, has_fusion><<<block_nums, block_dims, 0, stream>>>(                             \
             vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y, stride_row_x, channel_ratio, stride_channel_x, \
-            stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst); \
+            stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, \
+            stride_col_y, stride_col_dst, ids_stride);                                                                 \
     } break
     switch (L) {
         MMVQ_NVFP4_GCN_CASE(2);
@@ -1368,6 +1373,27 @@ static void mul_mat_vec_q_switch_ncols_dst(
         return idle * 8 <= iters_wide * 2;
     };
 
+    if constexpr (type == GGML_TYPE_NVFP4) {
+        // GGML_CUDA_NO_NVFP4_GCN_LG=1: short NVFP4 rows on GCN stay on the row-shared and MoE kernels
+        static const bool lg_off = getenv("GGML_CUDA_NO_NVFP4_GCN_LG") != nullptr;
+        if ((ncols_dst == 1 || has_ids) && table_id == MMVQ_PARAMETERS_GCN && !lg_off && fusion.gate == nullptr &&
+                fusion.x_bias == nullptr && fusion.shared_up == nullptr && blocks_per_row_x <= 72) {
+            const int L = blocks_per_row_x >= 32 ? 16 : blocks_per_row_x >= 16 ? 8 : 4;
+            if (fusion.x_scale != nullptr) {
+                mul_mat_vec_nvfp4_gcn_launch<true>(L, vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd,
+                    stride_row_x, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+                    stride_sample_x, stride_sample_y, stride_sample_dst, stride_col_y, stride_col_dst, ids_stride, nchannels_dst,
+                    has_ids ? ncols_dst : nsamples_dst, stream);
+            } else {
+                mul_mat_vec_nvfp4_gcn_launch<false>(L, vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd,
+                    stride_row_x, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+                    stride_sample_x, stride_sample_y, stride_sample_dst, stride_col_y, stride_col_dst, ids_stride, nchannels_dst,
+                    has_ids ? ncols_dst : nsamples_dst, stream);
+            }
+            return;
+        }
+    }
+
     if (has_ids && ncols_dst > 1) {
         // Multi-token MUL_MAT_ID path - dedicated MoE kernel
         mul_mat_vec_q_moe_launch<type>(
@@ -1376,25 +1402,6 @@ static void mul_mat_vec_q_switch_ncols_dst(
             stride_channel_x, stride_channel_y, stride_channel_dst,
             ncols_dst, ids_stride, warp_size, nchannels_dst, stream);
         return;
-    }
-
-    if constexpr (type == GGML_TYPE_NVFP4) {
-        // GGML_CUDA_NO_NVFP4_GCN_LG=1: short NVFP4 rows on GCN stay on the row-shared kernel
-        static const bool lg_off = getenv("GGML_CUDA_NO_NVFP4_GCN_LG") != nullptr;
-        if (ncols_dst == 1 && table_id == MMVQ_PARAMETERS_GCN && !lg_off && fusion.gate == nullptr &&
-                fusion.x_bias == nullptr && fusion.shared_up == nullptr && blocks_per_row_x <= 72) {
-            const int L = blocks_per_row_x >= 32 ? 16 : blocks_per_row_x >= 16 ? 8 : 4;
-            if (fusion.x_scale != nullptr) {
-                mul_mat_vec_nvfp4_gcn_launch<true>(L, vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd,
-                    stride_row_x, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
-                    stride_sample_x, stride_sample_y, stride_sample_dst, nchannels_dst, nsamples_dst, stream);
-            } else {
-                mul_mat_vec_nvfp4_gcn_launch<false>(L, vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd,
-                    stride_row_x, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
-                    stride_sample_x, stride_sample_y, stride_sample_dst, nchannels_dst, nsamples_dst, stream);
-            }
-            return;
-        }
     }
 
     switch (ncols_dst) {
