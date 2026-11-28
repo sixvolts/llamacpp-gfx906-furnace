@@ -7181,6 +7181,59 @@ static void ggml_cuda_flush_conv_store(ggml_backend_cuda_context * ctx, const gg
     ggml_cuda_op_conv_store(*ctx, args);
 }
 
+// Whether a fusion could start at matvec j: its next compute node reads it and is of a kind that the fusions
+// starting at a matvec take (MUL is left out, the matvec + MUL scale fusion is NVFP4 only).
+static bool ggml_cuda_mmvq_multi_fusable_consumer(const ggml_cgraph * cgraph, const int j) {
+    const ggml_tensor * mm = cgraph->nodes[j];
+    for (int k = j + 1; k < cgraph->n_nodes; ++k) {
+        const ggml_tensor * t = cgraph->nodes[k];
+        if (ggml_cuda_is_view_or_noop(t) || (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        switch (t->op) {
+            case GGML_OP_ADD: case GGML_OP_ADD_ID: case GGML_OP_SCALE: case GGML_OP_GLU:
+            case GGML_OP_MUL_MAT: case GGML_OP_MUL_MAT_ID: case GGML_OP_CONCAT:
+                break;
+            default:
+                return false;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            for (const ggml_tensor * src = t->src[s]; src != nullptr; src = src->view_src) {
+                if (src == mm) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+// The later Q8_0 matvecs (up to 3, within a window) that read the activation of matvec i and that
+// ggml_cuda_mul_mat_vec_q_multi may run with it; structural only (independent of the token count).
+static int ggml_cuda_mmvq_multi_candidates(const ggml_cgraph * cgraph, const int i, int * js) {
+    constexpr int window = 96;
+    const ggml_tensor * a = cgraph->nodes[i];
+    if (!ggml_cuda_mmvq_multi_group(a)) {
+        return 0;
+    }
+    const ggml_tensor * x_base = a->src[1]->view_src ? a->src[1]->view_src : a->src[1];
+    int n = 0;
+    for (int j = i + 1; j < cgraph->n_nodes && j <= i + window && n < 3; ++j) {
+        const ggml_tensor * b = cgraph->nodes[j];
+        const ggml_tensor * b_base = b->view_src ? b->view_src : b;
+        if (b_base == x_base && !ggml_cuda_is_view_or_noop(b)) {
+            break; // writes the activation
+        }
+        if (b->src[1] != a->src[1] || (b->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !ggml_cuda_mmvq_multi_group(b) ||
+                b->src[0]->ne[0] != a->src[0]->ne[0] || ggml_cuda_mmvq_multi_fusable_consumer(cgraph, j)) {
+            continue;
+        }
+        js[n++] = j;
+    }
+    return n;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     ggml_tensor * node = cgraph->nodes[i];
@@ -8747,6 +8800,59 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 #endif // defined(GGML_USE_HIP)
 
+    // Q8_0 MMVQ matvecs sharing their activation: the later ones (up to 3, within a window) run in this launch and
+    // are skipped where they stand (mmvq_multi_pending). No node is moved, a different order changes which other
+    // fusions match (with GGML_CUDA_MMVQ_MULTI_DEPS=1 graph_optimize keeps what lies in between allocated). A later
+    // matvec is taken only if nothing in between touches its output memory or writes the activation. GCN only (tested
+    // on gfx906).
+    // Last in ggml_cuda_try_fuse, so that the fusions starting at the first matvec are tried before.
+    if (cuda_ctx->mmvq_multi_pending.empty() && ggml_cuda_mmvq_multi_ok(node, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        const auto range_overlap = [](const ggml_tensor * t, const char * d0, const char * d1) {
+            if (t == nullptr || t->data == nullptr || t->buffer == nullptr) {
+                return false;
+            }
+            const char * t0 = (const char *) t->data;
+            const char * t1 = t0 + ggml_backend_buft_get_alloc_size(t->buffer->buft, t);
+            return t0 < d1 && d0 < t1;
+        };
+        int js[3];
+        const int nj = ggml_cuda_mmvq_multi_candidates(cgraph, i, js);
+        ggml_tensor * group[4] = { node };
+        int n = 1;
+        for (int c = 0; c < nj; ++c) {
+            const int j = js[c];
+            ggml_tensor * b = cgraph->nodes[j];
+            if (!ggml_cuda_mmvq_multi_ok(b, cc)) {
+                continue;
+            }
+            const char * d0 = (const char *) b->data;
+            const char * d1 = d0 + ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
+            bool clash = range_overlap(node->src[1], d0, d1);
+            for (int k = 0; k < n && !clash; ++k) {
+                clash = range_overlap(group[k], d0, d1);
+            }
+            for (int k = i + 1; k < j && !clash; ++k) {
+                const ggml_tensor * t = cgraph->nodes[k];
+                clash = range_overlap(t, d0, d1);
+                for (int s = 0; s < GGML_MAX_SRC && !clash; ++s) {
+                    clash = range_overlap(t->src[s], d0, d1);
+                }
+            }
+            if (!clash) {
+                group[n++] = b;
+            }
+        }
+        if (n >= 2) {
+            for (int k = 1; k < n; ++k) {
+                ggml_cuda_repack_xq_invalidate(*cuda_ctx, group[k]);
+                cuda_ctx->mmvq_multi_pending.push_back(group[k]);
+            }
+            ggml_cuda_mul_mat_vec_q_multi(*cuda_ctx, group, n);
+            return -1;
+        }
+    }
+
     return 0;
 }
 
@@ -8995,9 +9101,22 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                // already computed by an earlier ggml_cuda_mul_mat_vec_q_multi launch
+                if (!cuda_ctx->mmvq_multi_pending.empty()) {
+                    auto & pend = cuda_ctx->mmvq_multi_pending;
+                    auto it = std::find(pend.begin(), pend.end(), node);
+                    if (it != pend.end()) {
+                        pend.erase(it);
+                        continue;
+                    }
+                }
+
                 ggml_cuda_repack_xq_invalidate(*cuda_ctx, node);
                 cuda_ctx->cur_cgraph = cgraph;
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                if (nodes_to_skip < 0) {
+                    continue; // node computed, no neighbours taken
+                }
 
                 if (nodes_to_skip != 0) {
                     for (int j = 1; j <= nodes_to_skip; ++j) {
@@ -9117,6 +9236,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     // q8_1 buffers are only reusable within one graph evaluation
     cuda_ctx->q8_1_cache.clear();
+    cuda_ctx->mmvq_multi_pending.clear();
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -9231,6 +9351,33 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     }
 
     const bool disable_fusion = ggml_cuda_fusion_disabled();
+
+    // GGML_CUDA_MMVQ_MULTI_DEPS=1: what the nodes between a matvec and the later ones it runs with read or write stays
+    // allocated until those, so that their outputs, written early by ggml_cuda_mul_mat_vec_q_multi, cannot share memory
+    // with it. Groups then form in every Inkling pass (tg +2.8% on the MI50) at the cost of a larger compute buffer
+    // (+132 MiB at ub512), and the moved layout changes which memory-range-gated fusions apply (logits not
+    // byte-identical, KLD unchanged). Off, a group forms only where the allocator left the memory free.
+    static const bool mmvq_multi_deps = getenv("GGML_CUDA_MMVQ_MULTI_DEPS") != nullptr;
+    if (!disable_fusion && mmvq_multi_deps && GGML_CUDA_CC_IS_GCN(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            int js[3];
+            const int nj = ggml_cuda_mmvq_multi_candidates(cgraph, i, js);
+            for (int c = 0; c < nj; ++c) {
+                ggml_tensor * b = cgraph->nodes[js[c]];
+                for (int k = i + 1; k < js[c]; ++k) {
+                    params->add_alloc_dep(params->user_data, cgraph->nodes[k], b);
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        if (cgraph->nodes[k]->src[s]) {
+                            params->add_alloc_dep(params->user_data, cgraph->nodes[k]->src[s], b);
+                        }
+                    }
+                }
+            }
+            if (nj > 0) {
+                i = js[nj - 1];
+            }
+        }
+    }
 
     auto add_alloc_deps = [&](size_t start, size_t last_node) {
 

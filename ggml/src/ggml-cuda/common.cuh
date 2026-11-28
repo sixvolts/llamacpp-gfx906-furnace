@@ -1663,6 +1663,7 @@ struct ggml_backend_cuda_context {
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
     ggml_cuda_q8_1_cache                      q8_1_cache;   // cleared at the start of every graph evaluation
+    std::vector<const ggml_tensor *>          mmvq_multi_pending; // computed ahead by a multi matvec, skipped when reached
 
     uint64_t graph_gen = 0; // bumped per graph_compute
     const ggml_cgraph * cur_cgraph = nullptr; // graph being evaluated (for ops that look at their neighbours)
