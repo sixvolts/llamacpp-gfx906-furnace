@@ -1287,10 +1287,44 @@ static void mul_mat_vec_q_moe_launch(
     }
 }
 
+// vec_dot_nvfp4_q8_1(.., 0) + vec_dot_nvfp4_q8_1(.., 4): the whole 64-value block with the same expressions in the same
+// order, the UE4M3 scales read from a table of ggml_cuda_ue4m3_to_fp32 (the same values, ~3 instead of ~10 VALU ops)
+static __device__ __forceinline__ float nvfp4_gcn_block_dot(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int32_t kbx, const float * __restrict__ lut) {
+    const block_nvfp4 * bq4 = (const block_nvfp4 *) vbq + kbx;
+    uint32_t d4;
+    memcpy(&d4, bq4->d, sizeof(d4));
+    float half[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < VDR_NVFP4_Q8_1_MMVQ/2; i++) {
+            const int32_t iqs0 = 4*h + 2*i;
+            const int32_t iqs1 = iqs0 + 1;
+            const int32_t is = iqs0 >> 1;
+            const int2 v0 = get_int_from_table_16(get_int_b4(bq4->qs, iqs0), kvalues_mxfp4);
+            const int2 v1 = get_int_from_table_16(get_int_b4(bq4->qs, iqs1), kvalues_mxfp4);
+            const block_q8_1 * bq8 = bq8_1 + (is >> 1);
+            const int32_t i8 = ((is & 1) << 2);
+
+            int sumi = ggml_cuda_dp4a(v0.x, get_int_b4(bq8->qs, i8 + 0), 0);
+            sumi = ggml_cuda_dp4a(v0.y, get_int_b4(bq8->qs, i8 + 2), sumi);
+            sumi = ggml_cuda_dp4a(v1.x, get_int_b4(bq8->qs, i8 + 1), sumi);
+            sumi = ggml_cuda_dp4a(v1.y, get_int_b4(bq8->qs, i8 + 3), sumi);
+
+            const float d = lut[(d4 >> (8*is)) & 0xFF] * __low2float(bq8->ds);
+            sum += d * float(sumi);
+        }
+        half[h] = sum;
+    }
+    return half[0] + half[1];
+}
+
 // GCN NVFP4 matvec for short rows (one column, or one per token with ids; no gate or bias, optional per-expert scale): L lanes per row, 64/L rows per wave, each lane takes
 // whole blocks. The row-shared kernel leaves most lanes idle on its last K pass and needs one memory round trip
 // per pass, which bound the 18-36 block expert rows on gfx906.
-template <int L, bool has_fusion>
+template <int L, bool has_fusion, bool fast>
 __launch_bounds__(64, 1)
 static __global__ void mul_mat_vec_nvfp4_gcn(
         const void * GGML_CUDA_RESTRICT vx, const void * GGML_CUDA_RESTRICT vy, const int32_t * GGML_CUDA_RESTRICT ids,
@@ -1316,6 +1350,16 @@ static __global__ void mul_mat_vec_nvfp4_gcn(
     const uint32_t channel_y = ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     const uint32_t sample_x  = fastdiv(sample_dst, sample_ratio);
 
+    // fast: the UE4M3 scales from a table in LDS (nvfp4_gcn_block_dot)
+    __shared__ float lut[fast ? 256 : 1];
+    if constexpr (fast) {
+#pragma unroll
+        for (int i = threadIdx.x; i < 256; i += 64) {
+            lut[i] = ggml_cuda_ue4m3_to_fp32((uint8_t) i);
+        }
+        __syncthreads();
+    }
+
     float sum = 0.0f;
     if (valid) {
         const block_q8_1 * y = (const block_q8_1 *) vy + sample_dst*stride_sample_y + channel_y*stride_channel_y + token*stride_col_y;
@@ -1327,8 +1371,13 @@ static __global__ void mul_mat_vec_nvfp4_gcn(
             for (int it = 0; it < NI; ++it) {
                 const int  kb = kb0 + it*L;
                 const int  kc = min(kb, bpr - 1);
-                const float d = vec_dot_nvfp4_q8_1(vx, y + 2*kc, kbx0 + kc, 0) +
-                                vec_dot_nvfp4_q8_1(vx, y + 2*kc, kbx0 + kc, 4);
+                float d;
+                if constexpr (fast) {
+                    d = nvfp4_gcn_block_dot(vx, y + 2*kc, kbx0 + kc, lut);
+                } else {
+                    d = vec_dot_nvfp4_q8_1(vx, y + 2*kc, kbx0 + kc, 0) +
+                        vec_dot_nvfp4_q8_1(vx, y + 2*kc, kbx0 + kc, 4);
+                }
                 sum += kb < bpr ? d : 0.0f;
             }
         }
@@ -1358,13 +1407,22 @@ static void mul_mat_vec_nvfp4_gcn_launch(
         const uint32_t stride_col_dst, const uint32_t ids_stride, const int nchannels_dst, const int nsamples_dst,
         cudaStream_t stream) {
     const dim3 block_dims(64, 1, 1);
+    // GGML_CUDA_NO_NVFP4_GCN_LUT=1: the UE4M3 scales decoded per use instead of from the table
+    static const bool fast = getenv("GGML_CUDA_NO_NVFP4_GCN_LUT") == nullptr;
 #define MMVQ_NVFP4_GCN_CASE(c_L)                                                                                   \
     case c_L: {                                                                                                    \
         const dim3 block_nums((nrows_x + 64/c_L - 1) / (64/c_L), nchannels_dst, nsamples_dst);                     \
-        mul_mat_vec_nvfp4_gcn<c_L, has_fusion><<<block_nums, block_dims, 0, stream>>>(                             \
-            vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y, stride_row_x, channel_ratio, stride_channel_x, \
-            stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, \
-            stride_col_y, stride_col_dst, ids_stride);                                                                 \
+        if (fast) {                                                                                                \
+            mul_mat_vec_nvfp4_gcn<c_L, has_fusion, true><<<block_nums, block_dims, 0, stream>>>(                   \
+                vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y, stride_row_x, channel_ratio, stride_channel_x, \
+                stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, \
+                stride_col_y, stride_col_dst, ids_stride);                                                             \
+        } else {                                                                                                   \
+            mul_mat_vec_nvfp4_gcn<c_L, has_fusion, false><<<block_nums, block_dims, 0, stream>>>(                  \
+                vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y, stride_row_x, channel_ratio, stride_channel_x, \
+                stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, \
+                stride_col_y, stride_col_dst, ids_stride);                                                             \
+        }                                                                                                          \
     } break
     switch (L) {
         MMVQ_NVFP4_GCN_CASE(2);
