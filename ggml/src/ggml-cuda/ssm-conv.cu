@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "ssm-conv.cuh"
+#include "convstore.cuh"
 #include "unary.cuh"
 
 // the MUL by a tap and the ADD to the running sum round separately, as the separate kernels do
@@ -299,6 +300,9 @@ struct conv_step_args {
     float *         out;       // concat, contiguous [state_cols + T, C, n_seqs]
     int             C, T, n_seqs, n_cpy;
     conv_step_cpy   cpy[CONV_STEP_MAX_CPY];
+    char *          sl;        // rollback slots (ggml_cuda_match_conv_slots): [SC, K, C, n_seqs] view; else nullptr
+    int64_t         sl_nb1, sl_nb2, sl_nb3;
+    int             sl_win0, sl_kw;
     const float *   conv_w;    // fused SSM_CONV -> SILU: weights [SC + 1, C] (row stride conv_w_nb1); else nullptr
     int64_t         conv_w_nb1;
     float *         y;         // silu(conv) output, contiguous [C, T, n_seqs]
@@ -345,6 +349,17 @@ static __global__ void conv_step_concat_f32(const conv_step_args a) {
 #pragma unroll
             for (int k = 0; k < SC; k++) {
                 d[k] = from[k];
+            }
+        }
+        if (a.sl != nullptr) {
+            // window w (columns sl_win0 + w ..) to slot sl_kw - 1 - w
+            for (int w = 0; w < a.sl_kw; w++) {
+                float * d = (float *) (a.sl + (int64_t) (a.sl_kw - 1 - w) * a.sl_nb1 + b * a.sl_nb3 + (int64_t) c * a.sl_nb2);
+                const float * from = o + a.sl_win0 + w;
+#pragma unroll
+                for (int k = 0; k < SC; k++) {
+                    d[k] = from[k];
+                }
             }
         }
         if (a.conv_w != nullptr) {
@@ -510,6 +525,29 @@ int ggml_cuda_try_conv_step_fusion(ggml_backend_cuda_context & ctx, const ggml_c
         a.n_cpy++;
         last = k;
     }
+    // the rollback slots of the concat (n_rs_seq > 0) after the tail CPYs; thread c writes channel c of every slot
+    // after reading channel c of the cache, as for the CPYs
+    static const bool no_slots = getenv("GGML_CUDA_NO_CONV_SLOTS_FUSION") != nullptr;
+    if (!no_slots) {
+        ggml_cuda_conv_slots sl;
+        const int l2 = ggml_cuda_match_conv_slots(cgraph, last + 1, cat, sl);
+        const ggml_tensor * d = sl.dst;
+        auto ovl = [](const ggml_tensor * p, const ggml_tensor * q) {
+            const char * p0 = (const char *) p->data; const char * p1 = p0 + ggml_nbytes(p);
+            const char * q0 = (const char *) q->data; const char * q1 = q0 + ggml_nbytes(q);
+            return p0 < q1 && q0 < p1;
+        };
+        if (l2 > 0 && sl.n_cols == SC && d->nb[2] == (size_t) SC * sizeof(float) && d->ne[2] == C && d->ne[3] == ns &&
+                !ovl(d, cat) && !ovl(d, x) && (a.cache != nullptr ? !ovl(d, gr->src[1]) : !ovl(d, s0))) {
+            a.sl      = (char *) d->data;
+            a.sl_nb1  = d->nb[1];
+            a.sl_nb2  = d->nb[2];
+            a.sl_nb3  = d->nb[3];
+            a.sl_win0 = (int) sl.win0;
+            a.sl_kw   = sl.kw;
+            last      = l2;
+        }
+    }
     // the SSM_CONV -> SILU that reads the concat, when only views sit between it and the last CPY
     static const bool no_conv = getenv("GGML_CUDA_NO_CONV_STEP_CONV") != nullptr;
     int k = last + 1;
@@ -536,6 +574,10 @@ int ggml_cuda_try_conv_step_fusion(ggml_backend_cuda_context & ctx, const ggml_c
             const bool x_alias = silu->data == x->data && x->nb[0] == (size_t) C * sizeof(float) && x->nb[1] == sizeof(float) &&
                 x->nb[2] == (size_t) T * C * sizeof(float);
             bool clash = (ovl(x) && !x_alias) || ovl(cat) || ovl(w) || (a.cache == nullptr && ovl(s0));
+            if (a.sl != nullptr) {
+                const char * d0 = a.sl; const char * a0 = (const char *) silu->data;
+                clash = clash || (a0 < d0 + ggml_nbytes(cgraph->nodes[last]) && d0 < a0 + ggml_nbytes(silu));
+            }
             if (a.cache != nullptr) {
                 clash = clash || ovl(gr->src[0]) || ovl(gr->src[1]);
             }

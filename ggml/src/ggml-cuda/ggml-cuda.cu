@@ -6520,6 +6520,47 @@ static int ggml_cuda_match_conv_store(const ggml_cgraph * cgraph, int i, ggml_cu
     return last;
 }
 
+// CONCAT(a, b) along dim 0, then the rollback slots of build_conv_state_store (n_rs_seq > 0, see
+// ggml_cuda_match_conv_slots); returns the index of the SET_ROWS or -1. The short steps go to the fused conv step
+// (ggml_cuda_try_conv_step_fusion) first, which may read a from the cache instead.
+static int ggml_cuda_match_conv_store_slots(const ggml_cgraph * cgraph, int i, ggml_cuda_conv_store_args & p) {
+    const ggml_tensor * cat = cgraph->nodes[i];
+    if (cat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(cat, 0) != 0) {
+        return -1;
+    }
+    ggml_cuda_conv_slots sl;
+    const int last = ggml_cuda_match_conv_slots(cgraph, i + 1, cat, sl);
+    if (last < 0) {
+        return -1;
+    }
+    const ggml_tensor * a = cat->src[0];
+    const ggml_tensor * b = cat->src[1];
+    if (cat->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || !ggml_is_contiguous(cat) ||
+            cat->ne[3] != 1 || a->ne[3] != 1 || b->ne[3] != 1 || a->ne[1] != cat->ne[1] || b->ne[1] != cat->ne[1] ||
+            a->ne[2] != cat->ne[2] || b->ne[2] != cat->ne[2] || a->ne[0] + b->ne[0] != cat->ne[0] ||
+            cat->ne[1] > INT32_MAX || ggml_nelements(cat) > UINT32_MAX) {
+        return -1;
+    }
+    for (const ggml_tensor * in : { a, b }) {
+        if (ggml_cuda_tensors_overlap(cat, in) || ggml_cuda_tensors_overlap(sl.dst, in)) {
+            return -1;
+        }
+    }
+    if (ggml_cuda_tensors_overlap(cat, sl.dst)) {
+        return -1;
+    }
+    p.a      = a;
+    p.b      = b;
+    p.cat    = (ggml_tensor *) cat;
+    p.state  = nullptr;
+    p.col0   = 0;
+    p.n_cols = sl.n_cols;
+    p.slots  = sl.dst;
+    p.win0   = sl.win0;
+    p.kw     = sl.kw;
+    return last;
+}
+
 // an ADD(res2, scale) right after the fused convolution's SCALE at index last; returns the ADD's index or -1
 static int ggml_cuda_match_conv_post_add(const ggml_cgraph * cgraph, int last, const ggml_tensor * x, const ggml_tensor * w,
         const ggml_tensor * taps, const ggml_tensor * res, const ggml_tensor ** res2) {
@@ -7620,6 +7661,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             if (ggml_cuda_defer_conv_store(cuda_ctx, cgraph, last, args)) {
                 return last - i;
             }
+            ggml_cuda_op_conv_store(*cuda_ctx, args);
+            return last - i;
+        }
+    }
+
+    static const bool conv_slots_off = getenv("GGML_CUDA_NO_CONV_SLOTS_FUSION") != nullptr;
+    if (!conv_store_off && !conv_slots_off && node->op == GGML_OP_CONCAT) {
+        ggml_cuda_conv_store_args args;
+        const int last = ggml_cuda_match_conv_store_slots(cgraph, i, args);
+        if (last > 0) {
             ggml_cuda_op_conv_store(*cuda_ctx, args);
             return last - i;
         }
