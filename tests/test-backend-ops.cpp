@@ -15300,6 +15300,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
+    // inkling2 NVFP4 experts (128, 8 used): gate_up [2304 -> 2304] and down [1152 -> 2304], decode and a 3-token verify
+    for (int n : { 1, 3 }) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, false, 2304, n, 2304));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, false, 2304, n, 1152));
+    }
     // inkling2 decode attention projections (Q8_0, one token): q/gate, k/v, rel [2304 -> m] and out [3072 -> 2304]
     for (int m : { 3072, 1024, 384 }) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, 1, 2304, {1, 1}, {1, 1}));
