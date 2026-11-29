@@ -2549,7 +2549,7 @@ static __global__ void __launch_bounds__(256) gcn_f32_gemm_tinyk(
 static __global__ void __launch_bounds__(256) gcn_f32_gemm_tinyk_lds(
         const float * __restrict__ A, const float * __restrict__ B, float * __restrict__ C,
         const int M, const int N, const int K, const int lda, const int ldb, const int ldc,
-        const int64_t sA, const int64_t sB, const int64_t sC, const int r2) {
+        const int64_t sA, const int64_t sB, const int64_t sC, const int r2, const int n_per_block) {
     extern __shared__ float lds_tinyk[];
     float * as = lds_tinyk;            // [256][GCN_F32_TINYK_MAX_K + 1]
     float * bs = lds_tinyk + 256 * (GCN_F32_TINYK_MAX_K + 1);
@@ -2557,13 +2557,16 @@ static __global__ void __launch_bounds__(256) gcn_f32_gemm_tinyk_lds(
     const int m0  = blockIdx.x * 256;
     const int tid = threadIdx.x;
     const float * Ab = A + (int64_t) (blockIdx.y / r2) * sA;
-    const float * Bb = B + (int64_t) blockIdx.y * sB;
+    // the columns [n0, n0 + nn) of this block (blockIdx.z splits N when there are few matrices)
+    const int n0 = blockIdx.z * n_per_block;
+    const int nn = min(n_per_block, N - n0);
+    const float * Bb = B + (int64_t) blockIdx.y * sB + (int64_t) n0 * ldb;
     for (int i = tid; i < 256 * K; i += 256) {
         const int r = i / K;
         const int k = i % K;
         as[r * ars + k] = m0 + r < M ? Ab[(int64_t) (m0 + r) * lda + k] : 0.0f;
     }
-    for (int i = tid; i < N * K; i += 256) {
+    for (int i = tid; i < nn * K; i += 256) {
         const int n = i / K;
         const int k = i % K;
         bs[n * K + k] = Bb[(int64_t) n * ldb + k];
@@ -2578,8 +2581,8 @@ static __global__ void __launch_bounds__(256) gcn_f32_gemm_tinyk_lds(
     for (int k = 0; k < GCN_F32_TINYK_MAX_K; ++k) {
         a[k] = k < K ? as[tid * ars + k] : 0.0f;
     }
-    float * c = C + (int64_t) blockIdx.y * sC + m;
-    for (int n = 0; n < N; ++n) {
+    float * c = C + (int64_t) blockIdx.y * sC + (int64_t) n0 * ldc + m;
+    for (int n = 0; n < nn; ++n) {
         float acc = 0.0f;
 #pragma unroll
         for (int k = 0; k < GCN_F32_TINYK_MAX_K; ++k) {
@@ -2603,11 +2606,16 @@ static bool gcn_f32_gemm_batched(const float * A, const float * B, float * C,
         CUDA_CHECK(cudaGetLastError());
         return true;
     }
-    // the LDS kernel has a block per 256 rows and matrix: only when that fills the GPU (decode runs one matrix)
-    if (K <= GCN_F32_TINYK_MAX_K && N * K > 8 && N * K <= GCN_F32_TINYK_LDS_MAX_NK && (int64_t) ((M + 255) / 256) * nb >= 120) {
-        const dim3   grid((M + 255) / 256, nb);
-        const size_t nbytes = (256 * (GCN_F32_TINYK_MAX_K + 1) + (size_t) N * K) * sizeof(float);
-        gcn_f32_gemm_tinyk_lds<<<grid, 256, nbytes, stream>>>(A, B, C, M, N, K, lda, ldb, ldc, sA, sB, sC, r2);
+    // the LDS kernel has a block per 256 rows, matrix and group of columns: with few matrices (decode, speculative
+    // verify) the columns are split over blocks until there are ~120 (each output is the same sum either way)
+    static const bool no_tinyk_split = getenv("GGML_CUDA_NO_TINYK_SPLIT") != nullptr;
+    const int64_t mblocks = (int64_t) ((M + 255) / 256) * nb;
+    if (K <= GCN_F32_TINYK_MAX_K && N * K > 8 && N * K <= GCN_F32_TINYK_LDS_MAX_NK && (mblocks >= 120 || !no_tinyk_split)) {
+        const int    nsplit = mblocks >= 120 ? 1 : (int) std::min<int64_t>(N, (120 + mblocks - 1) / mblocks);
+        const int    npb    = (N + nsplit - 1) / nsplit;
+        const dim3   grid((M + 255) / 256, nb, (N + npb - 1) / npb);
+        const size_t nbytes = (256 * (GCN_F32_TINYK_MAX_K + 1) + (size_t) npb * K) * sizeof(float);
+        gcn_f32_gemm_tinyk_lds<<<grid, 256, nbytes, stream>>>(A, B, C, M, N, K, lda, ldb, ldc, sA, sB, sC, r2, npb);
         CUDA_CHECK(cudaGetLastError());
         return true;
     }
