@@ -2895,7 +2895,8 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 };
 
-// cost-aware draft length (the vllm-rdna adaptive K, env LLAMA_SPEC_ADAPTIVE_COST=1): expected tokens per step time,
+// cost-aware draft length (the vllm-rdna adaptive K, the default when adaptive; env LLAMA_SPEC_ADAPTIVE_EMA=1: the
+// acc_ema rule): expected tokens per step time,
 //   E(K) = 1 + p1 (1 + p + ... + p^(K-1)), rate(K) = E(K) / cost(K)
 // p1 is the acceptance of the first draft token and p the acceptance of each later one given the previous, per
 // sequence from decayed counts blended with pooled priors. cost(K) is the wall time between two draft calls after
@@ -3141,7 +3142,7 @@ struct common_speculative {
     int32_t            n_ad_min  = 1; // floor of the adaptive cap: n_min, as a shorter draft is dropped and never verified
     bool               adaptive  = false;
 
-    // adaptive draft length from the cost model above instead of the acc_ema rule (env LLAMA_SPEC_ADAPTIVE_COST=1)
+    // adaptive draft length from the cost model above (env LLAMA_SPEC_ADAPTIVE_EMA=1: the acc_ema rule instead)
     bool                    cost_aware = false;
     common_spec_cost_policy cost;
 };
@@ -3779,15 +3780,15 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         !(no_adaptive != nullptr && std::atoi(no_adaptive) != 0);
     result->acc_ema.assign(n_seq, (float) n_max_effective);
     {
-        const char * cost = getenv("LLAMA_SPEC_ADAPTIVE_COST");
-        result->cost_aware = result->adaptive && cost != nullptr && std::atoi(cost) != 0;
+        const char * ema = getenv("LLAMA_SPEC_ADAPTIVE_EMA");
+        result->cost_aware = result->adaptive && !(ema != nullptr && std::atoi(ema) != 0);
         if (result->cost_aware) {
             result->cost.init(n_seq, n_max_effective);
         }
     }
     if (result->adaptive) {
         SPC_INF("adaptive draft length enabled (cap = %d, %s, set LLAMA_SPEC_NO_ADAPTIVE=1 to disable)\n", n_max_effective,
-                result->cost_aware ? "cost-aware" : "acceptance EMA, LLAMA_SPEC_ADAPTIVE_COST=1 for the cost-aware one");
+                result->cost_aware ? "cost-aware, LLAMA_SPEC_ADAPTIVE_EMA=1 for the acceptance EMA" : "acceptance EMA");
     }
     const auto rates = common_speculative_synth_rates_resolve(&params, n_max_effective);
 
