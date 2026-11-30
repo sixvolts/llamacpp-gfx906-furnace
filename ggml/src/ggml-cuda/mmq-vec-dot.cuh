@@ -107,8 +107,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+// j_sup: columns at or past it are padding of a partial tile; their dot products are skipped (never written back)
+template <ggml_type type, int J, bool fallback, bool check_jsup = true> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a_jsup(
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_sup) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
@@ -126,6 +127,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
+            if (check_jsup && j >= j_sup) {
+                break;
+            }
 
 #pragma unroll
             for (int i0 = 0; i0 < I; i0 += warp_size) {
@@ -137,6 +141,11 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             }
         }
     }
+}
+
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a(
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+    ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a_jsup<type, J, fallback, false>(x, y, sum, k00, J);
 }
 
 template <ggml_type type, int J, bool fallback, mmq_q8_1_ds_layout ds_layout>
@@ -439,8 +448,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 }
 
 // Used for NVFP4, Q3_K, IQ2_S, and IQ2_XS
-template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+template <ggml_type type, int J, bool fallback, bool check_jsup = true> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a_jsup(
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_sup) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
@@ -458,6 +467,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
+            if (check_jsup && j >= j_sup) {
+                break;
+            }
 
 #pragma unroll
             for (int i0 = 0; i0 < I; i0 += warp_size) {
@@ -471,6 +483,11 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             }
         }
     }
+}
+
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a(
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+    ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a_jsup<type, J, fallback, false>(x, y, sum, k00, J);
 }
 
 // Used for Q3_K, IQ2_S, and IQ2_XS:
