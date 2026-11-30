@@ -6979,10 +6979,9 @@ static bool ggml_cuda_is_weight(const ggml_tensor * t) {
 // PAD(w, one zero row at the end of dim 1) -> MUL_MAT(pad, r) = the rel bias table, read only by the rel bias
 // chain at i + 2 (ggml_cuda_match_rel_bias). Structural checks only, independent of the batch: the reorder of
 // ggml_cuda_rel_bias_gemm_reorder uses it before allocation, the token count is checked at fusion time.
-// The fold reproduces the rocBLAS F32 GEMM, so only where the MUL_MAT takes it on RDNA2, or on GCN, where it takes
-// gcn_f32_gemm_tinyk(_lds): acc += a[k]*b[k] from k = 0 with contraction, the same sequential fma over k.
+// The fold reproduces the rocBLAS F32 GEMM, so only where the MUL_MAT takes it on RDNA2.
 static bool ggml_cuda_match_rel_bias_gemm(const ggml_cgraph * cgraph, const int i, const int cc, const int warp_size) {
-    if (i + 2 >= cgraph->n_nodes || !(GGML_CUDA_CC_IS_RDNA2(cc) || GGML_CUDA_CC_IS_GCN(cc))) {
+    if (i + 2 >= cgraph->n_nodes || !GGML_CUDA_CC_IS_RDNA2(cc)) {
         return false;
     }
     const ggml_tensor * pad = cgraph->nodes[i];
@@ -7036,7 +7035,7 @@ static bool ggml_cuda_match_rel_bias_gemm(const ggml_cgraph * cgraph, const int 
 static void ggml_cuda_rel_bias_gemm_reorder(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params,
         const int cc, const int warp_size) {
     constexpr int window = 64;
-    if (!(GGML_CUDA_CC_IS_RDNA2(cc) || GGML_CUDA_CC_IS_GCN(cc))) {
+    if (!GGML_CUDA_CC_IS_RDNA2(cc)) {
         return;
     }
     for (int j = 2; j < cgraph->n_nodes; ++j) {
