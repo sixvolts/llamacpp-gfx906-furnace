@@ -248,7 +248,32 @@ bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
     res &= has_rows == (h_rows != nullptr);
     res &= !has_rows || h_rows->ne[0] == params.ubatch.n_tokens;
 
+    if (draws >= 0) {
+        res &= draws == (int8_t) dspark_draws(params.ubatch, n_embd_state);
+    }
+
     return res;
+}
+
+bool llm_graph_input_embd_h::dspark_draws(const llama_ubatch & ubatch, int64_t n_embd_state) {
+    static const bool always = [] {
+        const char * e = getenv("LLAMA_DSPARK_DRAW_ALWAYS");
+        return e && atoi(e) != 0;
+    }();
+    if (always || !ubatch.embd_state || n_embd_state < 2 || ubatch.n_seqs_unq == 0) {
+        return true;
+    }
+    const int64_t n_tok = ubatch.n_tokens;
+    const int64_t block = n_tok / ubatch.n_seqs_unq;
+    if (block <= 0 || n_tok % ubatch.n_seqs_unq != 0) {
+        return true;
+    }
+    for (int64_t t = 0; t < n_tok; ++t) {
+        if (t % block != 0 && ubatch.embd_state[t*n_embd_state + 1] != 0.0f) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void llm_graph_input_batch_idxs::set_input(const llama_ubatch * ubatch) {

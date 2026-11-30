@@ -167,6 +167,14 @@ public:
     ggml_tensor * h      = nullptr; // F32 [n_embd_state, n_batch], the host input or the rows gathered with h_rows
     ggml_tensor * h_rows = nullptr; // I32 [n_batch], rows of the h_nextn device buffer of ctx_state_src, nullptr on the host path
 
+    // DSpark rnn head: whether the graph was built with the draw chain (-1: not tracked), see dspark_draws()
+    int8_t draws = -1;
+
+    // true when a draft row of the ubatch asks for a draw (1/temp != 0 in column 1 of a non-anchor state row)
+    //   greedy blocks only need the argmax, so their graph skips the top-k draw chain
+    //   env LLAMA_DSPARK_DRAW_ALWAYS=1: always build the draw chain
+    static bool dspark_draws(const llama_ubatch & ubatch, int64_t n_embd_state);
+
     const int64_t n_embd       = 0;
     const int64_t n_embd_state = 0;
 };

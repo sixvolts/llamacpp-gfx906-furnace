@@ -229,8 +229,9 @@ ggml_tensor * llama_model_dflash::build_dspark_inp_block(const llm_graph_context
 //   anchor row: f_rnn, an extra rnn input; draft row i: [uniform | 1/temp | 0...] of its draw
 //   each step draws its token at 1/temp (0: argmax) and packs [token, k, ids, probs] into h_nextn
 // softcap_after_bias: softcap(base + bias) instead of leaving the logits uncapped
+// draws: false when every block is greedy, the chain then follows the argmax and h_nextn gets no draws
 static void build_dspark_markov_head(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden = nullptr,
-        ggml_tensor * rnn_state = nullptr, bool softcap_after_bias = false) {
+        ggml_tensor * rnn_state = nullptr, bool softcap_after_bias = false, bool draws = true) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
@@ -289,7 +290,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         // the anchor row holds f_rnn, so it cannot be a draft row
         GGML_ASSERT(!has_conf && !sample_from_anchor && rnn_state->ne[0] == n_embd);
         f_rnn = state_rows(n_embd, 0, 0);
-        if (block_drafts > i_draft_beg) {
+        if (draws && block_drafts > i_draft_beg) {
             inv_temp  = state_rows(1, 1, i_draft_beg);
             is_greedy = ggml_scale_bias(ctx0, ggml_step(ctx0, inv_temp), -1.0f, 1.0f);
         }
@@ -341,7 +342,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         if (has_conf) {
             cat_conf = ggml_sigmoid(ctx0, ggml_view_2d(ctx0, base, 1, n_blocks, base_stride, 0));
         }
-        if (rnn_state) {
+        if (rnn_state && draws) {
             cat_draw = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_blocks), 0.0f);
         }
     }
@@ -418,7 +419,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             cat_conf = cat_conf ? ggml_concat(ctx0, cat_conf, conf, 1) : conf;
         }
 
-        if (rnn_state) {
+        if (rnn_state && draws) {
             ggml_tensor * packed = draw(col, i, prev);
             cat_draw = cat_draw ? ggml_concat(ctx0, cat_draw, packed, 1) : packed;
         } else if (i + 1 < block_drafts) {
@@ -464,6 +465,7 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
     // the Inkling2 rnn head state arrives as the state embedding of the block tokens
     ggml_tensor * inp_tokens = nullptr;
     ggml_tensor * rnn_state  = nullptr;
+    bool          draws      = true;
     if (hparams.dspark_f_rnn && ubatch.embd_state) {
         inp_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
         ggml_set_input(inp_tokens);
@@ -474,6 +476,8 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
         inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
         ggml_set_input(inp->h);
         rnn_state = inp->h;
+        draws = llm_graph_input_embd_h::dspark_draws(ubatch, n_embd);
+        inp->draws = draws;
         res->add_input(std::move(inp));
     } else {
         inp_tokens = build_inp_tokens();
@@ -492,7 +496,7 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
     if (!hparams.dspark_f_rnn) {
         build_dspark_markov_head(*this, model, inp_tokens);
     } else if (rnn_state) {
-        build_dspark_markov_head(*this, model, inp_tokens, cur, rnn_state, true);
+        build_dspark_markov_head(*this, model, inp_tokens, cur, rnn_state, true, draws);
     }
 }
 
