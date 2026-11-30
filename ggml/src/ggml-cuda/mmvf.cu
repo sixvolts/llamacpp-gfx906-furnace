@@ -506,6 +506,55 @@ static __global__ void mul_mat_vec_bf16_warp_rows(
     }
     dst[row] = value;
 }
+
+// GCN (wave64) form of the above for mul_mat_vec_f<nv_bfloat16, float, 1, block_size>, block_size 64 or 128
+// (max_block_size is 128 below RDNA1). The block kernel's second warp_reduce_sum sees [s0, s1, 0, ...] and
+// the GCN butterfly adds xor 1 first, so lane 0 ends with (s0 + s1) + 0; scale then bias as in the block kernel.
+template <int block_size>
+static __global__ void __launch_bounds__(256) mul_mat_vec_bf16_wave64_rows(
+        const nv_bfloat16 * __restrict__ x, const float * __restrict__ y, const float * __restrict__ x_scale,
+        const float * __restrict__ x_bias, float * __restrict__ dst, const int ncols2, const int64_t stride_row, const int nrows) {
+    constexpr int warp_size = 64;
+    constexpr int nvw       = block_size / warp_size;
+    static_assert(nvw == 1 || nvw == 2, "block size");
+    const int row  = blockIdx.x*(blockDim.x/warp_size) + threadIdx.x/warp_size;
+    const int lane = threadIdx.x % warp_size;
+    if (row >= nrows) {
+        return;
+    }
+    const int    * x2 = (const int *) (x + row*stride_row);
+    const float2 * y2 = (const float2 *) y;
+
+    float w[nvw];
+#pragma unroll
+    for (int v = 0; v < nvw; ++v) {
+        float sumf = 0.0f;
+        for (int col2 = v*warp_size + lane; col2 < ncols2; col2 += block_size) {
+            const int    tmpx  = x2[col2];
+            const float2 tmpy  = y2[col2];
+            const float  tmpx0 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx)[0]);
+            const float  tmpx1 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx)[1]);
+            ggml_cuda_mad(sumf, tmpx0, tmpy.x);
+            ggml_cuda_mad(sumf, tmpx1, tmpy.y);
+        }
+        w[v] = warp_reduce_sum<warp_size>(sumf);
+    }
+    if (lane != 0) {
+        return;
+    }
+    float value = w[0];
+    if constexpr (nvw == 2) {
+        value = w[0] + w[1];
+        value = value + 0.0f;
+    }
+    if (x_scale) {
+        value *= x_scale[0];
+    }
+    if (x_bias) {
+        value += x_bias[row];
+    }
+    dst[row] = value;
+}
 #endif // defined(GGML_USE_HIP)
 
 template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false>
@@ -592,6 +641,20 @@ void launch_mul_mat_vec_f_cuda(
 #define MMVF_WR(B) case B: mul_mat_vec_bf16_warp_rows<B><<<nb, bd, 0, stream>>>(x, y, bias, dst, ncols/2, stride_row, nrows); return;
                 MMVF_WR(64) MMVF_WR(96) MMVF_WR(128) MMVF_WR(160) MMVF_WR(192) MMVF_WR(224) MMVF_WR(256)
 #undef MMVF_WR
+                default: break;
+            }
+        }
+        const bool plain64 = !ids && nchannels_dst == 1 && nsamples_dst == 1 && fusion.gate == nullptr && fusion.gate_bias == nullptr &&
+            fusion.gate_scale == nullptr && warp_size == 64 && max_block_size == 128;
+        if (!warp_rows_off && plain64 && niter_best == 1 && nrows >= 4096 && nrows <= INT32_MAX) {
+            const int rows_per_block = 4;
+            const dim3 nb((nrows + rows_per_block - 1)/rows_per_block, 1, 1);
+            const dim3 bd(rows_per_block*64, 1, 1);
+            const float * scale = (const float *) fusion.x_scale;
+            const float * bias  = (const float *) fusion.x_bias;
+            switch (block_size_best) {
+                case  64: mul_mat_vec_bf16_wave64_rows< 64><<<nb, bd, 0, stream>>>(x, y, scale, bias, dst, ncols/2, stride_row, nrows); return;
+                case 128: mul_mat_vec_bf16_wave64_rows<128><<<nb, bd, 0, stream>>>(x, y, scale, bias, dst, ncols/2, stride_row, nrows); return;
                 default: break;
             }
         }
