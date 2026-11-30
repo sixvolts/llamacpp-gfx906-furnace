@@ -2895,6 +2895,233 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 };
 
+// cost-aware draft length (the vllm-rdna adaptive K, env LLAMA_SPEC_ADAPTIVE_COST=1): expected tokens per step time,
+//   E(K) = 1 + p1 (1 + p + ... + p^(K-1)), rate(K) = E(K) / cost(K)
+// p1 is the acceptance of the first draft token and p the acceptance of each later one given the previous, per
+// sequence from decayed counts blended with pooled priors. cost(K) is the wall time between two draft calls after
+// a K token draft, measured online on single-sequence steps; a K with fewer than 8 samples comes from a line fit.
+// A new draft length rebuilds the graphs of both contexts and recaptures the HIP graphs (two steps ~10 ms slower
+// each on the MI50, against ~30 ms steps), so the
+// policy is sticky: a request starts at K = 2 (which observes p1 and p), then moves only when the time saved over
+// the next 64 steps beats two switches, the switch cost measured as well. At K = 1 nothing is seen past the
+// first token: every 128 steps it spends 4 steps at K = 2.
+// env LLAMA_SPEC_COST_MS="c1,c2,...": a fixed cost table (ms for K = 1, 2, ..., the last step extends it, switch
+// 0.8 c1) and the pooled priors fixed, so the choice depends only on the request's own acceptance and is repeatable
+struct common_spec_cost_policy {
+    static constexpr float   decay     = 0.97f;  // per observation, on the per-sequence counts (~33 deep)
+    static constexpr float   decay_g   = 0.995f; // per observation, on the pooled counts (the priors of a new request)
+    static constexpr float   prior_w   = 2.0f;   // weight of the pooled estimate in the per-sequence one
+    static constexpr int32_t k_warm    = 2;      // draft length of the first steps of a request
+    static constexpr int32_t n_warm    = 8;
+    static constexpr int32_t horizon   = 64;     // steps a switch has to pay off in
+    static constexpr double  min_gain  = 0.05;   // a switch needs this much more tokens per ms
+    static constexpr int32_t probe_int = 128;    // at K = 1: every probe_int steps, probe_len steps at K = 2
+    static constexpr int32_t probe_len = 4;
+    static constexpr double  slope0    = 0.25;   // cost(K) / cost(1) - 1 per extra token, until two K are measured
+    static constexpr double  switch0   = 0.8;    // switch cost / cost(1) until measured
+
+    struct seq_state {
+        float   n1 = 0.0f, s1 = 0.0f; // first draft token: tries, accepts
+        float   np = 0.0f, sp = 0.0f; // later draft tokens: tries, accepts
+        int32_t k_last  = 0;          // draft length sent for verification in this step
+        int32_t k_cur   = 0;          // the current choice, 0 before the first
+        int32_t n_step  = 0;
+        int32_t n_probe = 0;          // steps left in a probe
+    };
+
+    std::vector<seq_state> seqs;
+    float g_n1 = 1.0f, g_s1 = 0.7f, g_np = 1.0f, g_sp = 0.6f;
+
+    // steady step cost per draft length 0..cap (us), mean of the first samples then EMA; the extra cost of the first
+    // step at a new length
+    std::vector<double> cost_us;
+    std::vector<float>  cost_n;
+    double  sw_us = 0.0;
+    float   sw_n  = 0.0f;
+    int64_t t_prev_us = -1; // start of the previous single-sequence draft call
+    int32_t k_prev    = -1; // its draft length
+    int32_t k_prev2   = -1; // the draft length of the step before it
+    int32_t n_same    = 0;  // steps at k_prev before it, counting it
+
+    std::vector<double> fixed_us; // LLAMA_SPEC_COST_MS, indexed by K, empty if unset
+
+    static void ema(double & c, float & n, double x) {
+        n += 1.0f;
+        c += (x - c) / std::min(n, 10.0f);
+    }
+
+    void init(uint32_t n_seq, int32_t cap) {
+        seqs.assign(n_seq, {});
+        if (const char * e = getenv("LLAMA_SPEC_COST_MS")) {
+            std::vector<double> v;
+            for (const auto & tok : string_split<std::string>(e, ',')) {
+                v.push_back(std::atof(tok.c_str()) * 1e3);
+            }
+            if (!v.empty() && std::all_of(v.begin(), v.end(), [](double x) { return x > 0.0; })) {
+                fixed_us.assign(cap + 1, 0.0);
+                const double d = v.size() >= 2 ? v.back() - v[v.size() - 2] : slope0*v[0];
+                for (int32_t k = 1; k <= cap; ++k) {
+                    const int32_t n = (int32_t) v.size();
+                    fixed_us[k] = k <= n ? v[k - 1] : v.back() + d*(k - n);
+                }
+            }
+        }
+        cost_us.assign(cap + 1, 0.0);
+        cost_n.assign(cap + 1, 0.0f);
+    }
+
+    void begin(llama_seq_id seq_id) {
+        std::string tab;
+        for (size_t k = 1; k < cost_us.size(); ++k) {
+            tab += string_format(" %zu:%.2f/%.0f", k, cost_us[k]/1e3, cost_n[k]);
+        }
+        SPC_TRC("cost ms/n:%s, switch %.2f/%.0f; pooled p1 %.3f p %.3f\n", tab.c_str(), sw_us/1e3, sw_n, g_s1/g_n1, g_sp/g_np);
+        seqs[seq_id] = {};
+        t_prev_us = -1;
+        k_prev    = -1;
+        k_prev2   = -1;
+        n_same    = 0;
+    }
+
+    // the time of a step at draft length k; switched: one of the first two steps at a new length (the graph rebuild,
+    // then the HIP graph capture)
+    void add_cost(int32_t k, double us, bool switched) {
+        if (k < 1 || k >= (int32_t) cost_us.size()) {
+            return;
+        }
+        double & c = cost_us[k];
+        if (switched) {
+            if (cost_n[k] >= 3.0f && us < 4.0*c) {
+                ema(sw_us, sw_n, std::max(0.0, us - c));
+            }
+            return;
+        }
+        if (cost_n[k] >= 3.0f && us > 2.0*c) {
+            return; // a stall outside the step (another request's prompt, the client)
+        }
+        ema(c, cost_n[k], us);
+    }
+
+    // cost(k) for k in 0..cap (us; relative units when nothing was measured) and the switch cost
+    double costs(std::vector<double> & out) const {
+        if (!fixed_us.empty()) {
+            out = fixed_us;
+            return switch0*fixed_us[1];
+        }
+        const int32_t cap = (int32_t) cost_us.size() - 1;
+        out.assign(cap + 1, 0.0);
+        double sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+        int n_meas = 0;
+        for (int32_t k = 1; k <= cap; ++k) {
+            if (cost_n[k] >= 2.0f) {
+                const double w = cost_n[k];
+                sw += w; sx += w*k; sy += w*cost_us[k]; sxx += w*k*k; sxy += w*k*cost_us[k];
+                n_meas++;
+            }
+        }
+        double a = 1.0 - slope0, b = slope0; // cost = a + b k
+        if (n_meas >= 2 && sw*sxx - sx*sx > 0) {
+            b = (sw*sxy - sx*sy) / (sw*sxx - sx*sx);
+        }
+        if (n_meas == 1 || (n_meas >= 2 && b <= 0)) {
+            // the prior slope through the mean
+            b = slope0 * (sy/sw) / (1.0 + slope0*(sx/sw - 1.0));
+        }
+        if (n_meas >= 1) {
+            a = (sy - b*sx) / sw;
+        }
+        for (int32_t k = 1; k <= cap; ++k) {
+            out[k] = cost_n[k] >= 8.0f ? cost_us[k] : std::max(a + b*k, 1e-3);
+        }
+        return sw_n >= 4.0f ? 2.0*sw_us : switch0*out[1];
+    }
+
+    int32_t choose(llama_seq_id seq_id, int32_t k_min, int32_t k_max) {
+        auto & st = seqs[seq_id];
+        st.n_step++;
+
+        const auto pick = [&](int32_t k) {
+            st.k_cur = std::clamp(k, k_min, k_max);
+            return st.k_cur;
+        };
+
+        if (st.n_step <= n_warm) {
+            return pick(k_warm);
+        }
+        if (st.n_probe > 0) {
+            st.n_probe--;
+            return std::clamp(k_warm, k_min, k_max);
+        }
+
+        const double p1 = (st.s1 + prior_w*g_s1/g_n1) / (st.n1 + prior_w);
+        const double p  = (st.sp + prior_w*g_sp/g_np) / (st.np + prior_w);
+
+        std::vector<double> c;
+        const double c_sw = costs(c);
+
+        std::vector<double> e(k_max + 1, 1.0);
+        double term = p1;
+        for (int32_t k = 1; k <= k_max; ++k) {
+            e[k] = e[k - 1] + term;
+            term *= p;
+        }
+        const int32_t k_cur = std::clamp(st.k_cur > 0 ? st.k_cur : k_warm, k_min, k_max);
+        int32_t k_best = k_cur;
+        for (int32_t k = k_min; k <= k_max; ++k) {
+            if (e[k]/c[k] > e[k_best]/c[k_best]) {
+                k_best = k;
+            }
+        }
+        // the time the current length needs for horizon steps' tokens, minus what the best one needs for them
+        const double t_cur  = horizon*c[k_cur];
+        const double t_best = horizon*e[k_cur] * c[k_best]/e[k_best];
+        // and the best rate has to be min_gain over the current one: K moves on an extrapolation of p, so a small
+        // predicted gain is mostly noise that a switch and its way back pay for
+        const bool gain = t_best*(1.0 + min_gain) < t_cur;
+        int32_t k = k_best != k_cur && gain && t_cur - t_best > 2.0*c_sw ? k_best : k_cur;
+
+        if (k == 1 && k_max > 1 && st.n_step % probe_int == 0) {
+            st.n_probe = probe_len - 1;
+            k = k_warm;
+            SPC_TRC("seq %d: probe K %d\n", seq_id, k);
+            return std::clamp(k, k_min, k_max); // keeps k_cur
+        }
+        if (k != k_cur) {
+            SPC_TRC("seq %d: step %d p1 %.3f p %.3f, K %d -> %d (saves %.1f ms / %d steps, switch %.1f ms)\n", seq_id,
+                    st.n_step, p1, p, k_cur, k, (t_cur - t_best)/1e3, horizon, c_sw/1e3);
+        }
+        return pick(k);
+    }
+
+    void accept(llama_seq_id seq_id, int32_t n_accepted) {
+        auto & st = seqs[seq_id];
+        const int32_t d = st.k_last;
+        st.k_last = 0;
+        if (d <= 0) {
+            return;
+        }
+        const int32_t n = std::min(n_accepted, d);
+        // reached positions: 1..min(n + 1, d), accepted: 1..n
+        const float a1 = n >= 1 ? 1.0f : 0.0f;
+        const float tp = (float) std::max(0, std::min(n + 1, d) - 1);
+        const float ap = (float) std::max(0, n - 1);
+        // the later-token counts decay only with new evidence: a run of K = 1 keeps what K = 2 saw
+        // with a fixed cost table the pooled priors stay at their defaults too, so a request does not depend on the
+        // ones before it
+        const bool pool = fixed_us.empty();
+        st.n1 = decay*st.n1 + 1.0f; st.s1 = decay*st.s1 + a1;
+        if (pool) {
+            g_n1 = decay_g*g_n1 + 1.0f; g_s1 = decay_g*g_s1 + a1;
+        }
+        if (tp > 0.0f) {
+            st.np = decay*st.np + tp; st.sp = decay*st.sp + ap;
+            if (pool) {
+                g_np = decay_g*g_np + tp; g_sp = decay_g*g_sp + ap;
+            }
+        }
+    }
+};
+
 struct common_speculative {
     common_speculative_draft_params_vec dparams;
 
@@ -2913,6 +3140,10 @@ struct common_speculative {
     int32_t            n_max_cap = 0;
     int32_t            n_ad_min  = 1; // floor of the adaptive cap: n_min, as a shorter draft is dropped and never verified
     bool               adaptive  = false;
+
+    // adaptive draft length from the cost model above instead of the acc_ema rule (env LLAMA_SPEC_ADAPTIVE_COST=1)
+    bool                    cost_aware = false;
+    common_spec_cost_policy cost;
 };
 
 static common_ngram_map get_common_ngram_map(
@@ -3518,6 +3749,8 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .n_max_cap   = */ 0,
         /* .n_ad_min    = */ 1,
         /* .adaptive    = */ false,
+        /* .cost_aware  = */ false,
+        /* .cost        = */ {},
     });
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
@@ -3545,8 +3778,16 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     result->adaptive  = n_max_effective >= n_max_adaptive_min && model_drafters &&
         !(no_adaptive != nullptr && std::atoi(no_adaptive) != 0);
     result->acc_ema.assign(n_seq, (float) n_max_effective);
+    {
+        const char * cost = getenv("LLAMA_SPEC_ADAPTIVE_COST");
+        result->cost_aware = result->adaptive && cost != nullptr && std::atoi(cost) != 0;
+        if (result->cost_aware) {
+            result->cost.init(n_seq, n_max_effective);
+        }
+    }
     if (result->adaptive) {
-        SPC_INF("adaptive draft length enabled (cap = %d, set LLAMA_SPEC_NO_ADAPTIVE=1 to disable)\n", n_max_effective);
+        SPC_INF("adaptive draft length enabled (cap = %d, %s, set LLAMA_SPEC_NO_ADAPTIVE=1 to disable)\n", n_max_effective,
+                result->cost_aware ? "cost-aware" : "acceptance EMA, LLAMA_SPEC_ADAPTIVE_COST=1 for the cost-aware one");
     }
     const auto rates = common_speculative_synth_rates_resolve(&params, n_max_effective);
 
@@ -3599,6 +3840,9 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
     // a new request on this sequence starts optimistic again, not at the previous request's acceptance
     if (spec->adaptive && seq_id >= 0 && seq_id < (llama_seq_id) spec->acc_ema.size()) {
         spec->acc_ema[seq_id] = (float) spec->n_max_cap;
+        if (spec->cost_aware) {
+            spec->cost.begin(seq_id);
+        }
     }
 
     for (auto & impl : spec->impls) {
@@ -3643,6 +3887,19 @@ void common_speculative_draft(common_speculative * spec) {
         if (n_drafting == 0) {
             return;
         }
+
+        // the time since the previous single-sequence draft call is the cost of that step at its draft length
+        if (spec->cost_aware) {
+            auto & cp = spec->cost;
+            const int64_t t_now = ggml_time_us();
+            if (n_drafting == 1 && cp.t_prev_us >= 0 && cp.k_prev >= 0) {
+                cp.n_same = cp.k_prev2 == cp.k_prev ? cp.n_same + 1 : 1;
+                cp.add_cost(cp.k_prev, (double) (t_now - cp.t_prev_us), cp.n_same <= 2);
+            }
+            cp.k_prev2   = n_drafting == 1 ? cp.k_prev : -1;
+            cp.t_prev_us = n_drafting == 1 ? t_now : -1;
+            cp.k_prev    = -1;
+        }
     }
 
     // the per-sequence cap of this round: a little past what recent acceptance says will be accepted. The margin is
@@ -3650,11 +3907,15 @@ void common_speculative_draft(common_speculative * spec) {
     // climb back after a fully accepted draft. It is published on dp.n_max for the draft, so block drafters build
     // a narrower block instead of paying for positions that are cut afterwards.
     std::vector<int32_t> n_max_saved(dparams.size());
+    std::vector<uint8_t> was_drafting(dparams.size());
     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
         auto & dp = dparams[seq_id];
         n_max_saved[seq_id] = dp.n_max;
+        was_drafting[seq_id] = dp.drafting;
         if (spec->adaptive && dp.drafting) {
-            const int32_t n_ad = std::clamp((int32_t) std::lround(spec->acc_ema[seq_id] * 1.3f) + 1, spec->n_ad_min, spec->n_max_cap);
+            const int32_t n_ad = spec->cost_aware
+                ? spec->cost.choose(seq_id, spec->n_ad_min, spec->n_max_cap)
+                : std::clamp((int32_t) std::lround(spec->acc_ema[seq_id] * 1.3f) + 1, spec->n_ad_min, spec->n_max_cap);
             dp.n_max = dp.n_max > 0 ? std::min(dp.n_max, n_ad) : n_ad;
         }
     }
@@ -3718,6 +3979,13 @@ void common_speculative_draft(common_speculative * spec) {
 
     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
         dparams[seq_id].n_max = n_max_saved[seq_id];
+        if (spec->cost_aware && was_drafting[seq_id]) {
+            const int32_t k = (int32_t) dparams[seq_id].result->size();
+            spec->cost.seqs[seq_id].k_last = k;
+            if (spec->cost.t_prev_us >= 0) {
+                spec->cost.k_prev = std::max(spec->cost.k_prev, k); // the one drafting sequence
+            }
+        }
     }
 
     // these sequences failed to generate a draft
@@ -3762,6 +4030,9 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
     if (spec->adaptive && seq_id >= 0 && seq_id < (llama_seq_id) spec->acc_ema.size()) {
         constexpr float alpha = 0.2f;
         spec->acc_ema[seq_id] = (1.0f - alpha)*spec->acc_ema[seq_id] + alpha*(float) n_accepted;
+        if (spec->cost_aware) {
+            spec->cost.accept(seq_id, n_accepted);
+        }
     }
 
     // accept with the rest of the implementations, using is_other == true
