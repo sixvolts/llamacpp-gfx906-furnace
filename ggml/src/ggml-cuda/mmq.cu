@@ -254,10 +254,14 @@ void ggml_cuda_mul_mat_q(
 
             // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
             ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
-            // GCN (DP4A): the dot products of a partial tile's padding columns are skipped, so tiles of 1.5x the mean
-            // (at least 32) leave fewer experts with a second, mostly empty tile
-            if (GGML_CUDA_CC_IS_GCN(cc) && (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_Q8_0)) {
-                ncols_opt = std::max<int64_t>((3*ncols_opt + 1)/2, 32);
+            // GCN (DP4A): the dot products of a partial tile's padding columns are skipped, so from 4 tokens per expert
+            // on, tiles of 1.5x the mean (at least 32) leave fewer experts with a second, mostly empty tile (below 4 the
+            // wider tile is slower). Multiples of 16: the J = 40 tiles measured 6x slower than J = 32 on gfx906.
+            // Env GGML_CUDA_NO_MMQ_MOE_WIDE=1: the mean as upstream.
+            static const bool moe_wide_off = getenv("GGML_CUDA_NO_MMQ_MOE_WIDE") != nullptr;
+            if (!moe_wide_off && GGML_CUDA_CC_IS_GCN(cc) && (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_Q8_0) &&
+                    ncols_opt >= 4) {
+                ncols_opt = GGML_PAD(std::max<int64_t>((3*ncols_opt + 1)/2, 32), 16);
             }
         }
 
