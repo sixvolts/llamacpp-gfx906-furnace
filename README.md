@@ -73,6 +73,26 @@ What it does:
   `GGML_CUDA_REPACK=0`), while a power-capped card can do better with
   some types off.
 
+## One MI50: Inkling-2-Mini (26B looped MoE, NVFP4)
+
+Updated 2026-11-30: `gfx906-perf` now carries upstream af5c58347 (merged, with
+DSpark from [#32218](https://github.com/ggml-org/llama.cpp/pull/32218)) and the
+gfx906 work for [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
+at Unsloth's UD-Q4_K_XL: rocBLAS-free GEMMs (ROCm 7.x has no gfx906 rocBLAS
+kernels), wave64 NVFP4 expert kernels with tiles sized for the routing,
+wave64 versions of the model's fused kernels, and a faster DSpark drafter with
+a cost-aware adaptive draft length.
+
+| one MI50 32 GB, `-fa on` | t/s |
+|---|---:|
+| pp512 / tg128 | 1021 / 58.0 |
+| pp512 / tg128 at 32k depth | 633 / 49.9 |
+| DSpark drafter (2 tokens), server, 6-prompt mean, temperature 0 | 73.6 (56.8 without) |
+| DSpark drafter (2 tokens), server, 6-prompt mean, temperature 1.0 | 62.4 (53.4 without) |
+
+Download, build, server flags, VRAM by context and settings:
+[INKLING.md](INKLING.md).
+
 ## Four MI50s: Qwen3.8-Flash-Next / Swift 1.5 (177B MoE, UD-Q4_K_XL)
 
 Layer split across 4x MI50 32 GB (ROCm 7.1). gfx906 PCIe peer copies
