@@ -93,6 +93,26 @@ a cost-aware adaptive draft length.
 Download, build, server flags, VRAM by context and settings:
 [INKLING.md](INKLING.md).
 
+## One MI50: Qwen4-35B-A3B (35B-A3B MoE, sparse attention, engram)
+
+Updated 2026-12-04: `gfx906-perf` runs
+[Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) at Unsloth's UD-Q4_K_XL
+(upstream's `qwen4exp` model with the final upstream Qwen4 commit,
+[#33626](https://github.com/ggml-org/llama.cpp/pull/33626)), on the fork's existing gfx906
+kernels. The 11.5 GB n-gram ("engram") table stays in system RAM
+(`-ot per_layer_token_embd=CPU`); the model and its MTP head fit on the card with 128k of context
+(256k with `GGML_CUDA_REPACK_Q4_K=0`).
+
+| one MI50 32 GB, `-fa on` | t/s |
+|---|---:|
+| pp512 / tg128 | 861-1120 / 75.1 |
+| pp512 / tg128 at 32k depth | 725 / 67.4 |
+| MTP (2 tokens), server, 6-prompt mean, temperature 0 | 96.0 (67.2 without) |
+| MTP (2 tokens), server, 6-prompt mean, temperature 1.0 | 99.7 (73.2 without) |
+
+Download, build, server flags, VRAM by context and settings:
+[QWEN4.md](QWEN4.md).
+
 ## Four MI50s: Qwen3.8-Flash-Next / Swift 1.5 (177B MoE, UD-Q4_K_XL)
 
 Layer split across 4x MI50 32 GB (ROCm 7.1). gfx906 PCIe peer copies
