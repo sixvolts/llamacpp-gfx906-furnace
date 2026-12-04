@@ -2117,6 +2117,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     ml.done_getting_tensors();
 
+    // tensors read lazily from the mapping (e.g. a per-layer n-gram table) need the page cache: mapping the other
+    // tensors would fill it with pages that are only read once, so read those instead and leave the cache to the rows
+    if (params.load_mode == LLAMA_LOAD_MODE_AUTO && ml.read_instead_of_map()) {
+        LLAMA_LOG_INFO("%s: lazy tensors present: reading the other tensors instead of mapping them\n", __func__);
+    }
+
     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
 

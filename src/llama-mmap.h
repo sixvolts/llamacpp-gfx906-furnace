@@ -58,6 +58,9 @@ struct llama_mmap {
 
     void unmap_fragment(size_t first, size_t last);
 
+    // read the given ranges into the page cache on a background thread
+    void prefetch_async(const ranges & rs);
+
     static const bool SUPPORTED;
 
 private:

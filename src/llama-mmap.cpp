@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
+#include <thread>
+#include <vector>
 
 #ifdef __has_include
     #if __has_include(<unistd.h>)
@@ -708,6 +710,7 @@ struct llama_mmap::impl {
     impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
         size = file->size();
         int fd = file->file_id();
+        own_fd = dup(fd);
         int flags = MAP_SHARED;
         if (numa) { prefetch = 0; }
 #ifdef __linux__
@@ -824,13 +827,41 @@ struct llama_mmap::impl {
         mapped_fragments = std::move(new_mapped_fragments);
     }
 
+    void prefetch_async(const llama_mmap::ranges & rs) {
+        if (own_fd < 0 || rs.empty()) {
+            return;
+        }
+        const int fd = dup(own_fd);
+        if (fd < 0) {
+            return;
+        }
+        // plain reads: POSIX_FADV_WILLNEED is best effort and gives up quietly under memory pressure
+        std::thread([fd, rs]() {
+            const size_t chunk = 8u << 20;
+            std::vector<char> buf(chunk);
+            for (const auto & r : rs) {
+                for (size_t off = r.first; off < r.second; off += chunk) {
+                    if (pread(fd, buf.data(), std::min(chunk, r.second - off), off) <= 0) {
+                        break;
+                    }
+                }
+            }
+            close(fd);
+        }).detach();
+    }
+
     ~impl() {
         for (const auto & frag : mapped_fragments) {
             if (munmap((char *) addr + frag.first, frag.second - frag.first)) {
                 LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
             }
         }
+        if (own_fd >= 0) {
+            close(own_fd);
+        }
     }
+
+    int own_fd = -1;
 #elif defined(_WIN32)
     HANDLE hMapping = nullptr;
 
@@ -883,6 +914,10 @@ struct llama_mmap::impl {
         }
     }
 
+    void prefetch_async(const llama_mmap::ranges & rs) {
+        GGML_UNUSED(rs);
+    }
+
     void unmap_fragment(size_t first, size_t last) {
         GGML_UNUSED(first);
         GGML_UNUSED(last);
@@ -918,6 +953,10 @@ struct llama_mmap::impl {
 
         throw std::runtime_error("mmap not supported");
     }
+
+    void prefetch_async(const llama_mmap::ranges & rs) {
+        GGML_UNUSED(rs);
+    }
 #endif
 
     void * addr;
@@ -932,6 +971,7 @@ size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+void llama_mmap::prefetch_async(const ranges & rs) { pimpl->prefetch_async(rs); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;

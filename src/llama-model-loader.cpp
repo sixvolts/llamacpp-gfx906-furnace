@@ -6,6 +6,10 @@
 #include "llama-hparams.h"
 #include "llama.h"
 
+#ifdef __linux__
+#include <fcntl.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cinttypes>
@@ -1617,6 +1621,71 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
     return sub_ranges(merge_ranges(std::move(own_ranges)), merge_ranges(std::move(other)));
 }
 
+bool llama_model_loader::read_instead_of_map() {
+    if (!use_mmap || !lazy.any()) {
+        return false;
+    }
+    static const bool off = getenv("LLAMA_LAZY_PREFETCH") != nullptr && atoi(getenv("LLAMA_LAZY_PREFETCH")) == 0;
+    if (off) {
+        return false;
+    }
+    // reading copies host tensors into RAM where mapping shares the page cache: only worth it when the other
+    // weights go to devices (with experts or all layers on the CPU, keep mapping them)
+    size_t host_bytes = 0;
+    for (const auto & [key, ctx] : ctx_map) {
+        if (key.lazy || !ggml_backend_buft_is_host(key.buft)) {
+            continue;
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t; t = ggml_get_next_tensor(ctx.get(), t)) {
+            host_bytes += ggml_nbytes(t);
+        }
+    }
+    if (host_bytes > ((size_t) 2 << 30)) {
+        return false;
+    }
+    use_mmap        = false;
+    drop_read_pages = true;
+    return true;
+}
+
+// read the lazy rows into the page cache in the background: they are gathered at random, so a row that is not in RAM
+// costs one disk read during prompt processing
+void llama_model_loader::prefetch_lazy() const {
+    if (!drop_read_pages) {
+        return;
+    }
+    size_t total = 0;
+    for (uint32_t idx = 0; idx < mappings.size(); idx++) {
+        for (const auto & r : lazy.for_file(idx)) {
+            total += r.second - r.first;
+        }
+    }
+    size_t avail = 0;
+#ifdef __linux__
+    if (FILE * f = fopen("/proc/meminfo", "r")) {
+        char line[256];
+        unsigned long long kb = 0;
+        while (fgets(line, sizeof(line), f)) {
+            if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                avail = (size_t) kb * 1024;
+                break;
+            }
+        }
+        fclose(f);
+    }
+#endif
+    if (total > avail / 10 * 9) {
+        LLAMA_LOG_INFO("%s: not prefetching %.2f GiB of lazy rows, %.2f GiB of RAM available\n", __func__,
+                total/1073741824.0, avail/1073741824.0);
+        return;
+    }
+    LLAMA_LOG_INFO("%s: reading %.2f GiB of lazy rows into the page cache in the background\n", __func__,
+            total/1073741824.0);
+    for (uint32_t idx = 0; idx < mappings.size(); idx++) {
+        mappings.at(idx)->prefetch_async(lazy.for_file(idx));
+    }
+}
+
 void llama_model_loader::unmap_weight(const llama_tensor_weight & w) const {
     if (!use_mmap) { return; }
     mappings.at(w.idx)->unmap_fragment(w.offs, w.offs + ggml_nbytes(w.tensor));
@@ -1925,6 +1994,12 @@ bool llama_model_loader::load_all_data(
                     }
                 }
             }
+#ifdef __linux__
+            // the data is in its buffer now: its file pages would only compete with the lazy rows for the page cache
+            if (drop_read_pages) {
+                posix_fadvise(file->file_id(), weight->offs, n_size, POSIX_FADV_DONTNEED);
+            }
+#endif
         }
 
         size_done += n_size;
@@ -1966,6 +2041,7 @@ bool llama_model_loader::load_all_data(
                 }
             }
         }
+        prefetch_lazy();
         if (progress_callback) {
             // Even though the model is done loading, we still honor
             // cancellation since we need to free allocations.

@@ -77,6 +77,7 @@ struct llama_model_loader {
     size_t   n_bytes    = 0;
 
     bool use_mmap = false;
+    bool drop_read_pages = false; // set by read_instead_of_map()
     bool use_direct_io = false;
     bool check_tensors;
     bool no_alloc;
@@ -252,6 +253,11 @@ struct llama_model_loader {
     std::vector<mapping_range> get_mapping_ranges(uint32_t idx, ggml_context * ctx) const;
 
     // release a weight's mmap pages
+    // with lazy tensors (unless LLAMA_LAZY_PREFETCH=0): read the other tensors from the file instead of mapping them and
+    // drop their pages after reading, so the page cache is left to the lazy rows; returns true if it switched
+    bool read_instead_of_map();
+    void prefetch_lazy() const;
+
     void unmap_weight(const llama_tensor_weight & w) const;
 
     // read a byte range of a weight's data
