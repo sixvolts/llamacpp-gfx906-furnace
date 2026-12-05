@@ -385,7 +385,7 @@ __global__ void topk_moe_cuda(const float *         logits,
 // never binds since the top k hold at least k/n of the mass) or the delayed softmax over the
 // selected logits is wanted. Outputs match the serial kernel up to summation order.
 static __device__ __forceinline__ uint32_t topk_moe_ordered_bits(const float v) {
-    const uint32_t u = __float_as_uint(v == 0.0f ? 0.0f : v);
+    const uint32_t u = __float_as_uint(v + 0.0f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 

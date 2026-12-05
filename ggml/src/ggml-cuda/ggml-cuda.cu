@@ -7382,7 +7382,7 @@ static int ggml_cuda_mmvq_multi_candidates(const ggml_cgraph * cgraph, const int
     return n;
 }
 
-static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, bool is_concurrent_event_active) {
 
     ggml_tensor * node = cgraph->nodes[i];
 
@@ -7393,7 +7393,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 0;
     }
 
-    const bool no_concurrent = cuda_ctx->stream_context().concurrent_events.empty();
+    const bool no_concurrent = !is_concurrent_event_active;
 
     if (no_concurrent && node->op == GGML_OP_CONCAT) {
         const int n = ggml_cuda_try_conv_step_fusion(*cuda_ctx, cgraph, i);
@@ -8803,8 +8803,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     ggml_get_unary_op(cgraph->nodes[j]) == GGML_UNARY_OP_SIGMOID) {
                 sig = cgraph->nodes[j];
             }
-            if (ggml_cuda_op_add_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], sig)) {
-                return sig != nullptr ? j - i : 2;
+            if (sig != nullptr && ggml_cuda_op_add_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], sig)) {
+                return j - i;
+            }
+            if (ggml_cuda_op_add_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], nullptr)) {
+                return 2;
             }
         }
     }
@@ -9316,7 +9319,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 ggml_cuda_repack_xq_invalidate(*cuda_ctx, node);
                 cuda_ctx->q8_1_cache.invalidate(node);
                 cuda_ctx->cur_cgraph = cgraph;
-                int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i, is_concurrent_event_active);
                 if (nodes_to_skip < 0) {
                     continue; // node computed, no neighbours taken
                 }
