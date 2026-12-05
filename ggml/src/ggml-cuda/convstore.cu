@@ -103,7 +103,7 @@ static __device__ __forceinline__ void conv_store_put(char * state, const conv_s
         const int j0 = i0 - col0;
         if (j0 >= 0 && j0 < n_cols) {
             // element order of the copied view, unravelled over the state view
-            const uint32_t l  = j0 + n_cols*(c + nch*i2);
+            const uint32_t l  = (uint32_t) ((int64_t) j0 + (int64_t) n_cols*((int64_t) c + (int64_t) nch*i2));
             const uint2    e0 = fast_div_modulo(l, s_ne0);
             const uint2    e1 = fast_div_modulo(e0.x, s_ne1);
             *(float *) (state + e0.y*s_nb0 + e1.y*s_nb1 + e1.x*s_nb2) = v;
@@ -189,7 +189,7 @@ void ggml_cuda_op_conv_store(ggml_backend_cuda_context & ctx, const ggml_cuda_co
         sl.kw   = p.kw;
     }
     char * state = p.slots ? nullptr : (char *) st->data;
-    if (cat->ne[0] >= 32) {
+    if (cat->ne[0] >= 32 && (cat->ne[1] + 31)/32 <= 65535 && cat->ne[2] <= 65535) {
         const dim3 grid((cat->ne[0] + 31)/32, (cat->ne[1] + 31)/32, cat->ne[2]);
         auto * kern = p.slots ? conv_store_tiled_f32<true> : conv_store_tiled_f32<false>;
         kern<<<grid, dim3(32, 8, 1), 0, ctx.stream()>>>(
@@ -202,7 +202,7 @@ void ggml_cuda_op_conv_store(ggml_backend_cuda_context & ctx, const ggml_cuda_co
         return;
     }
     const int64_t k = ggml_nelements(cat);
-    GGML_ASSERT(k <= UINT32_MAX);
+    GGML_ASSERT(k <= INT32_MAX);
     const int block = 256;
     auto * kern = p.slots ? conv_store_f32<true> : conv_store_f32<false>;
     kern<<<(k + block - 1)/block, block, 0, ctx.stream()>>>(

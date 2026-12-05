@@ -1063,6 +1063,16 @@ static __device__ __forceinline__ void qsa_quad_load(const float4 q, float v[4])
 }
 
 // R > 0 fixes the member count at compile time so all member rows load at once; R == 0 reads r
+static __device__ __forceinline__ float qsa_sumsq4_no_fma(const float v0, const float v1, const float v2, const float v3) {
+#pragma clang fp contract(off)
+#ifdef GGML_USE_HIP
+    return (v0 * v0 + v1 * v1) + (v2 * v2 + v3 * v3);
+#else
+    return __fadd_rn(__fadd_rn(__fmul_rn(v0, v0), __fmul_rn(v1, v1)),
+                     __fadd_rn(__fmul_rn(v2, v2), __fmul_rn(v3, v3)));
+#endif
+}
+
 template <typename T, int R>
 static __global__ void __launch_bounds__(256) qsa_pool_norm_rope_f32(
         const T * __restrict__ src, const int32_t * __restrict__ idx, const float * __restrict__ w,
@@ -1165,7 +1175,7 @@ static __global__ void __launch_bounds__(256) qsa_pool_norm_rope_f32(
 
         // butterfly levels 1-2 inside the lane, 3-6 across the 16 lanes of each half row.
         // rms_norm rounds each square before adding, so keep these from contracting into fma
-        float t = (__fmul_rn(v[0], v[0]) + __fmul_rn(v[1], v[1])) + (__fmul_rn(v[2], v[2]) + __fmul_rn(v[3], v[3]));
+        float t = qsa_sumsq4_no_fma(v[0], v[1], v[2], v[3]);
         t += __shfl_xor(t, 1, 64);
         t += __shfl_xor(t, 2, 64);
         t += __shfl_xor(t, 4, 64);
@@ -1226,7 +1236,8 @@ bool ggml_cuda_qsa_pool_ok(const ggml_tensor * get_rows, const ggml_tensor * sca
         k->nb[1] % pair == 0 && k->nb[2] % pair == 0 && ((uintptr_t) k->data) % pair == 0 &&
         k->ne[3] == 1 && idx->type == GGML_TYPE_I32 && ggml_is_contiguous(idx) && idx->ne[2] == 1 && idx->ne[3] == 1 &&
         idx->ne[1] == k->ne[2] && w->type == GGML_TYPE_F32 && ggml_nelements(w) == 128 && ggml_is_contiguous(w) &&
-        rope->type == GGML_TYPE_F32 && ggml_is_contiguous(rope) && rope->ne[0] == 128 && rope->ne[1] == 1 &&
+        rope->type == GGML_TYPE_F32 && ggml_is_contiguous(rope) && rope->ne[0] == 128 && rope->ne[1] == 1 && rope->ne[3] == 1 &&
+        ((uintptr_t) rope->data) % 16 == 0 &&
         rope->src[2] == nullptr && (mode & GGML_ROPE_TYPE_MROPE) && mode != GGML_ROPE_TYPE_VISION &&
         n_offs == 0 && n_dims > 0 && n_dims <= 64 && n_dims % 2 == 0 && // one rotated pair per lane of a 32-lane half
         ggml_nelements(scale) == ggml_nelements(rope) && ggml_nelements(rms_norm) == ggml_nelements(rope);
@@ -1273,6 +1284,7 @@ void ggml_cuda_op_qsa_pool_norm_rope(ggml_backend_cuda_context & ctx, const ggml
     const int n_stream = (int) k->ne[2];
     const int n_blocks = (int) (idx->ne[0] / r);
     const int n_rows   = n_blocks*n_stream;
+    GGML_ASSERT(r >= 1 && r <= 32);
     GGML_ASSERT(rope->ne[2] == n_rows);
 
     const int64_t s_idx = idx->nb[1] / sizeof(int32_t);

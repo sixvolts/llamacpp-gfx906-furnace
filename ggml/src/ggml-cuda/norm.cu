@@ -333,7 +333,7 @@ static __global__ void rms_norm_mul_q8_f32(const float * x, float * dst, const i
 // GDN output gate: RMS_NORM -> MUL(w) -> MUL(sigmoid(z)) in one kernel, plus q8_1 blocks when yq != nullptr.
 // Same operation order as rms_norm_f32<256, true> and unary_gated_q8_kernel<op_sigmoid>, so results are identical.
 static __global__ void __launch_bounds__(256) rms_norm_mul_sigmoid_gate_f32(
-        const float * x, const int64_t sx1, const int64_t sx2, const int64_t sx3, const float * __restrict__ mul, const int64_t smul1,
+        const float * x, const int64_t sx1, const int64_t sx2, const int64_t sx3, const float * mul, const int64_t smul1,
         const float * z, const int64_t sz1, float * dst, const int ncols, const float eps, block_q8_1 * __restrict__ yq) {
     const int nrows     = gridDim.x;
     const int nchannels = gridDim.y;
@@ -386,8 +386,8 @@ static __global__ void __launch_bounds__(1024) hc_post_rms_norm_mul_q8_f32(
         const float * inject, const int64_t sinj, const float * x, const int64_t sx1, const float * sma_a, const float * sma_g,
         const float * residual, const int64_t sr1, const int64_t sr2, float * post, const float s_in, const float s_out,
         const float * __restrict__ mul, float * dst, const int ncols, const float eps, block_q8_1 * __restrict__ yq) {
-    const int s   = blockIdx.x;
-    const int it  = blockIdx.y;
+    const int it  = blockIdx.x;
+    const int s   = blockIdx.y;
     const int tid = threadIdx.x;
 
     const float   w  = s_out / (1.0f + expf(-s_in * inject[s + it * sinj]));
@@ -473,7 +473,7 @@ static __global__ void rms_norm_scale_f32(const float * x, float * dst, const in
     const int tid       = threadIdx.x;
 
     x   += sample*stride_sample + channel*stride_channel + row*stride_row;
-    dst += ((sample*nchannels + channel)*nrows + row)*ncols;
+    dst += (((int64_t) sample*nchannels + channel)*nrows + row)*ncols;
 
     float tmp = 0.0f;
 
@@ -512,7 +512,7 @@ static __global__ void rms_norm_scale2_f32(const float * x0, float * dst0, const
     const float * x   = pair == 0 ? x0 : x1;
     float *       dst = pair == 0 ? dst0 : dst1;
     x   += sample*stride_sample + channel*stride_channel + row*stride_row;
-    dst += ((sample*nchannels + channel)*nrows + row)*ncols;
+    dst += (((int64_t) sample*nchannels + channel)*nrows + row)*ncols;
 
     float tmp = 0.0f;
     for (int col = tid; col < ncols; col += block_size) {
@@ -1056,7 +1056,7 @@ bool ggml_cuda_op_rms_norm_fused_q8(ggml_backend_cuda_context & ctx, ggml_tensor
     const int64_t ne00 = src->ne[0];
     if (yq == nullptr || ne00 % QK8_1 != 0 || ne00 < 1024 || !ggml_is_contiguous(mul_tensor) ||
             !ggml_are_same_shape(mul_tensor, dst) || src->nb[0] != sizeof(float) || mul_src->nb[0] != sizeof(float) ||
-            mul_src->type != GGML_TYPE_F32) {
+            mul_src->type != GGML_TYPE_F32 || src->ne[2] > 65535 || src->ne[3] > 65535) {
         return false;
     }
     float eps;
@@ -1087,16 +1087,20 @@ bool ggml_cuda_op_add_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tenso
         return false;
     }
     // outputs may equal an input exactly (in place) but must not partially overlap one
+    auto ovl = [](const ggml_tensor * x, const ggml_tensor * y) {
+        const char * x0 = (const char *) x->data; const char * x1 = x0 + ggml_nbytes(x);
+        const char * y0 = (const char *) y->data; const char * y1 = y0 + ggml_nbytes(y);
+        return x0 < y1 && y0 < x1;
+    };
     auto partial = [](const ggml_tensor * x, const ggml_tensor * y) {
         const char * x0 = (const char *) x->data; const char * x1 = x0 + ggml_nbytes(x);
         const char * y0 = (const char *) y->data; const char * y1 = y0 + ggml_nbytes(y);
         return x0 < y1 && y0 < x1 && !(x0 == y0 && x1 == y1);
     };
-    const ggml_tensor * outs[2] = { add, mul_tensor };
-    for (const ggml_tensor * o : outs) {
-        if (partial(o, a) || partial(o, b) || partial(o, w)) {
-            return false;
-        }
+    // add writes before Pass 2 reads w, so add must not overlap w at all
+    if (ovl(add, w) || partial(add, a) || partial(add, b) ||
+            partial(mul_tensor, a) || partial(mul_tensor, b) || partial(mul_tensor, w)) {
+        return false;
     }
     const char * s0 = (const char *) add->data;        const char * s1 = s0 + ggml_nbytes(add);
     const char * d0 = (const char *) mul_tensor->data; const char * d1 = d0 + ggml_nbytes(mul_tensor);
@@ -1250,8 +1254,9 @@ bool ggml_cuda_op_rms_norm_scale2(ggml_backend_cuda_context & ctx, ggml_tensor *
     const ggml_tensor * x1 = n1->src[0];
     if (x0->type != GGML_TYPE_F32 || x1->type != GGML_TYPE_F32 || sc0->type != GGML_TYPE_F32 || sc1->type != GGML_TYPE_F32 ||
             !ggml_is_contiguous(sc0) || !ggml_is_contiguous(sc1) || !ggml_are_same_shape(x0, x1) ||
-            !ggml_are_same_shape(sc0, sc1) || x0->nb[0] != sizeof(float) ||
+            !ggml_are_same_shape(sc0, sc1) || x0->nb[0] != sizeof(float) || x1->nb[0] != sizeof(float) ||
             x0->nb[1] != x1->nb[1] || x0->nb[2] != x1->nb[2] || x0->nb[3] != x1->nb[3] || x0->ne[0] >= 1024 ||
+            x0->ne[2] > 65535 || x0->ne[3] * 2 > 65535 ||
             memcmp(n0->op_params, n1->op_params, sizeof(float)) != 0 || memcmp(sc0->op_params, sc1->op_params, 2 * sizeof(float)) != 0) {
         return false;
     }
@@ -1371,7 +1376,7 @@ bool ggml_cuda_op_hc_post_rms_norm_q8(ggml_backend_cuda_context & ctx, const ggm
     memcpy(&eps, norm->op_params, sizeof(float));
     const bool sma = sma_b != nullptr;
     auto kernel = sma ? hc_post_rms_norm_mul_q8_f32<4, true> : hc_post_rms_norm_mul_q8_f32<4, false>;
-    kernel<<<dim3(hc, nt), 1024, 0, ctx.stream()>>>(
+    kernel<<<dim3(nt, hc), 1024, 0, ctx.stream()>>>(
         (const float *) inject->data, inject->nb[1] / sizeof(float), (const float *) x->data, x->nb[1] / sizeof(float),
         sma ? (const float *) sma_a->data : nullptr, sma ? (const float *) sma_g->data : nullptr,
         (const float *) res->data, res->nb[1] / sizeof(float), res->nb[2] / sizeof(float),
@@ -1391,6 +1396,7 @@ bool ggml_cuda_op_rms_norm_mul_sigmoid_gate(ggml_backend_cuda_context & ctx, ggm
             !(w_bcast || (w->ne[0] == ncols && w->ne[1] == x->ne[1] && ggml_nelements(w) == ncols * x->ne[1])) ||
             !ggml_is_contiguous(gate_mul) || ggml_nelements(z) != ggml_nelements(gate_mul) || z->ne[0] != ncols ||
             z->nb[2] != z->ne[1] * z->nb[1] || z->nb[3] != z->ne[2] * z->nb[2] ||
+            x->ne[2] > 65535 || x->ne[3] > 65535 ||
             !ggml_are_same_shape(mul_tensor, x) || !ggml_are_same_shape(gate_mul, mul_tensor)) {
         return false;
     }

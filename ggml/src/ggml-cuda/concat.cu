@@ -221,7 +221,10 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
         CUDA_CHECK(cudaMemcpyAsync((char *) dst->data + size0, src1->data, size1, cudaMemcpyDeviceToDevice, stream));
     } else if (dim == 0 && !ggml_is_quantized(src0->type) &&
                src0->nb[0] == sizeof(T) && dst->nb[0] == sizeof(T) &&
-               src1->nb[1] == sizeof(T) && src1->nb[0] != sizeof(T) && src1->ne[1] > 1) {
+               src1->nb[1] == sizeof(T) && src1->nb[0] != sizeof(T) && src1->ne[1] > 1 &&
+               dst->ne[2] <= 65535 && dst->ne[3] <= 65535 &&
+               (src1->ne[1] + CONCAT_TR_TILE - 1) / CONCAT_TR_TILE <= 65535 &&
+               src1->ne[2] * src1->ne[3] <= 65535) {
         if (src0->ne[0] > 0) {
             const dim3 grid0(dst->ne[1], dst->ne[2], dst->ne[3]);
             concat_dim0_copy_src0<T><<<grid0, 64, 0, stream>>>(

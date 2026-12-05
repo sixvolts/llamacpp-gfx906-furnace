@@ -385,7 +385,7 @@ __global__ void topk_moe_cuda(const float *         logits,
 // never binds since the top k hold at least k/n of the mass) or the delayed softmax over the
 // selected logits is wanted. Outputs match the serial kernel up to summation order.
 static __device__ __forceinline__ uint32_t topk_moe_ordered_bits(const float v) {
-    const uint32_t u = __float_as_uint(v);
+    const uint32_t u = __float_as_uint(v == 0.0f ? 0.0f : v);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
@@ -479,9 +479,9 @@ __global__ void topk_moe_rank_cuda(const float * logits, float * weights, int32_
     // softmax over the k winners (== full softmax renormalised over the top k), one wave
     if (t < 64) {
         const float x = t < n_expert_used ? chosen[t] : -INFINITY;
-        const float m = warp_reduce_max(x);
+        const float m = warp_reduce_max<64>(x);
         const float e = t < n_expert_used ? (x == m ? 1.0f : expf(x - m)) : 0.0f; // all -inf rows stay finite
-        const float s = warp_reduce_sum(e);
+        const float s = warp_reduce_sum<64>(e);
         if (t < n_expert_used) {
             weights[t] = e / s * scale_val;
         }
@@ -494,7 +494,8 @@ static bool topk_moe_rank_applicable(ggml_backend_cuda_context & ctx, const int 
     static const bool disabled = getenv("GGML_CUDA_NO_TOPK_RANK") != nullptr;
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     // the rank kernel knows no expert groups (DeepSeek-style group masking runs in the generic kernel)
-    if (disabled || !GGML_CUDA_CC_IS_GCN(cc) || has_bias || config.use_sigmoid || config.use_sqrt_softplus || config.n_groups > 0 ||
+    if (disabled || !GGML_CUDA_CC_IS_GCN(cc) || has_bias || config.use_sigmoid || config.use_sqrt_softplus ||
+            config.with_norm_eps || config.n_groups > 0 ||
             n_expert_used > 64 || (n_expert != 256 && n_expert != 512)) {
         return false;
     }
@@ -529,12 +530,24 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
     dim3         block_dims(warp_size, rows_per_block, 1);
     cudaStream_t stream = ctx.stream();
     if (topk_moe_rank_applicable(ctx, n_expert, n_expert_used, clamp_val, config, has_bias)) {
-        if (n_expert == 512) {
-            topk_moe_rank_cuda<512><<<n_rows, 512, 0, stream>>>(logits, weights, ids, n_rows, n_expert_used, scale_val);
-        } else {
-            topk_moe_rank_cuda<256><<<n_rows, 256, 0, stream>>>(logits, weights, ids, n_rows, n_expert_used, scale_val);
+        // topk_moe_rank_cuda launches 1 block per row with no cross-block barrier; reject if n_rows > 1
+        // and weights/ids alias logits (ggml_cuda_check_fusion_memory_ranges allows aliasing for n_rows <= 4).
+        const char * l0 = (const char *) logits;
+        const char * l1 = l0 + (size_t) n_rows * n_expert * sizeof(float);
+        const char * w0 = (const char *) weights;
+        const char * w1 = w0 + (size_t) n_rows * n_expert_used * sizeof(float);
+        const char * i0 = (const char *) ids;
+        const char * i1 = i0 + (size_t) n_rows * n_expert_used * sizeof(int32_t);
+        const bool alias_race = n_rows > 1 && ((l0 < w1 && w0 < l1) || (l0 < i1 && i0 < l1));
+        if (!alias_race) {
+            if (n_expert == 512) {
+                topk_moe_rank_cuda<512><<<n_rows, 512, 0, stream>>>(logits, weights, ids, n_rows, n_expert_used, scale_val);
+            } else {
+                topk_moe_rank_cuda<256><<<n_rows, 256, 0, stream>>>(logits, weights, ids, n_rows, n_expert_used, scale_val);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return;
         }
-        return;
     }
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
 

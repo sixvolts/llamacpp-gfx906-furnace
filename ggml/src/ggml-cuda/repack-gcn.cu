@@ -50,23 +50,29 @@ static inline ggml_type repack_eff_type(const ggml_type type) {
     return (type == GGML_TYPE_Q3_K && relabel) ? GGML_TYPE_Q6_K : type;
 }
 
+static __host__ __device__ inline size_t repack_align4(const size_t x) {
+    return (x + 3u) & ~(size_t) 3u;
+}
+
 static inline size_t repack_gcn_nbytes(const ggml_type type_in, const int64_t ne0, const int64_t ne1) {
     const ggml_type type    = repack_eff_type(type_in);
     const int64_t nsp      = repack_q4k_nsp(ne0);
     const int64_t n_blocks = ne0 / 256;
+    size_t nbytes = 0;
     switch (type) {
-        case GGML_TYPE_Q3_K: return (size_t) ne1 * (nsp * 14 + n_blocks * 2);
-        case GGML_TYPE_Q4_K: return (size_t) ne1 * (nsp * 18 + n_blocks * 4);
-        case GGML_TYPE_Q5_K: return (size_t) ne1 * (nsp * 22 + n_blocks * 4);
-        case GGML_TYPE_Q6_K: return (size_t) ne1 * (nsp * 26 + n_blocks * 2);
-        case GGML_TYPE_Q8_0: return (size_t) ne1 * nsp * 34;
-        case GGML_TYPE_Q5_1: return (size_t) ne1 * nsp * 24;
+        case GGML_TYPE_Q3_K: nbytes = (size_t) ne1 * (nsp * 14 + n_blocks * 2); break;
+        case GGML_TYPE_Q4_K: nbytes = repack_align4((size_t) ne1 * nsp * 18) + (size_t) ne1 * n_blocks * 4; break;
+        case GGML_TYPE_Q5_K: nbytes = repack_align4((size_t) ne1 * nsp * 22) + (size_t) ne1 * n_blocks * 4; break;
+        case GGML_TYPE_Q6_K: nbytes = (size_t) ne1 * (nsp * 26 + n_blocks * 2); break;
+        case GGML_TYPE_Q8_0: nbytes = (size_t) ne1 * nsp * 34; break;
+        case GGML_TYPE_Q5_1: nbytes = (size_t) ne1 * nsp * 24; break;
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_IQ4_XS:
-        case GGML_TYPE_IQ3_S:  return (size_t) ne1 * nsp * 18;
+        case GGML_TYPE_IQ3_S:  nbytes = (size_t) ne1 * nsp * 18; break;
         default:             GGML_ABORT("unsupported repack type");
     }
+    return GGML_PAD(nbytes, 16);
 }
 
 // GGML_CUDA_REPACK and the per-type GGML_CUDA_REPACK_<type> switches: unset -> `def`;
@@ -169,10 +175,11 @@ static void repack_q4k_host(const block_q4_K * blocks, uint8_t * dst, const int6
     const int64_t nsp      = repack_q4k_nsp(ne0);
     const size_t  nib_len  = (size_t) ne1 * nsp * 16;
     const size_t  sm_len   = (size_t) ne1 * nsp * 2;
+    const size_t  dd_off   = repack_align4(nib_len + sm_len);
 
     // The padding sub-block (when nsp != ne0/32) must read as zero
     // weights with zero scales so the kernel can include it harmlessly.
-    memset(dst, 0, nib_len + sm_len + (size_t) ne1 * n_blocks * 4);
+    memset(dst, 0, repack_gcn_nbytes(GGML_TYPE_Q4_K, ne0, ne1));
 
     for (int64_t row = 0; row < ne1; row++) {
         for (int64_t blk = 0; blk < n_blocks; blk++) {
@@ -181,7 +188,7 @@ static void repack_q4k_host(const block_q4_K * blocks, uint8_t * dst, const int6
             // superblock plane: raw fp16 d, dmin per 256 weights
             // (block_q4_K starts with d at byte 0, dmin at byte 2 —
             // guaranteed by the ggml-common.h size/layout asserts)
-            uint8_t * dd = dst + nib_len + sm_len + (size_t)(row * n_blocks + blk) * 4;
+            uint8_t * dd = dst + dd_off + (size_t)(row * n_blocks + blk) * 4;
             memcpy(dd, b, 4);
 
             for (int s = 0; s < 8; s++) {
@@ -225,14 +232,15 @@ static void repack_q5k_host(const block_q5_K * blocks, uint8_t * dst, const int6
     const size_t  nib_len  = (size_t) ne1 * nsp * 16;
     const size_t  qh_len   = (size_t) ne1 * nsp * 4;
     const size_t  sm_len   = (size_t) ne1 * nsp * 2;
+    const size_t  dd_off   = repack_align4(nib_len + qh_len + sm_len);
 
-    memset(dst, 0, nib_len + qh_len + sm_len + (size_t) ne1 * n_blocks * 4);
+    memset(dst, 0, repack_gcn_nbytes(GGML_TYPE_Q5_K, ne0, ne1));
 
     for (int64_t row = 0; row < ne1; row++) {
         for (int64_t blk = 0; blk < n_blocks; blk++) {
             const block_q5_K * b = &blocks[row * n_blocks + blk];
 
-            uint8_t * dd = dst + nib_len + qh_len + sm_len + (size_t)(row * n_blocks + blk) * 4;
+            uint8_t * dd = dst + dd_off + (size_t)(row * n_blocks + blk) * 4;
             memcpy(dd, b, 4); // fp16 d, dmin lead the block
 
             for (int s = 0; s < 8; s++) {
@@ -694,7 +702,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q4k_repacked(
     const uint16_t * smp = reinterpret_cast<const uint16_t *>(
         wbase + (size_t) ne1 * nsp * 16);
     const uint32_t * ddp = reinterpret_cast<const uint32_t *>(
-        wbase + (size_t) ne1 * nsp * 16 + (size_t) ne1 * nsp * 2);
+        wbase + repack_align4((size_t) ne1 * nsp * 18));
     const uint32_t n_super = n_sub >> 3;
 
     float acc[ROWS] = {0.0f, 0.0f};
@@ -853,7 +861,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q5k_repacked(
     const uint16_t * smp = reinterpret_cast<const uint16_t *>(
         wbase + (size_t) ne1 * nsp * 16 + (size_t) ne1 * nsp * 4);
     const uint32_t * ddp = reinterpret_cast<const uint32_t *>(
-        wbase + (size_t) ne1 * nsp * 16 + (size_t) ne1 * nsp * 4 + (size_t) ne1 * nsp * 2);
+        wbase + repack_align4((size_t) ne1 * nsp * 22));
 
     float acc[ROWS] = {0.0f, 0.0f};
 
@@ -1359,9 +1367,9 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q5_1_repacked_pack(
     __syncthreads();
     // one thread per (group, row): sum its n_sub partials
     const uint32_t n_rows_blk = rpb * DOWN_R;
-    if (tid < n_rows_blk) {
-        const uint32_t g  = tid / rpb;
-        const uint32_t rr = tid - g * rpb;
+    for (uint32_t tr = tid; tr < n_rows_blk; tr += 256) {
+        const uint32_t g  = tr / rpb;
+        const uint32_t rr = tr - g * rpb;
         const uint32_t row = blockIdx.x * rpb * DOWN_R + g * rpb + rr;
         if (row < ne1) {
             float acc = 0.0f;
@@ -1486,7 +1494,9 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_kq_repacked_pack(
     const uint8_t * p1  = wbase + plane * 16;
     const uint16_t * smp = reinterpret_cast<const uint16_t *>(
         type == GGML_TYPE_Q4_K ? p1 : type == GGML_TYPE_Q5_K ? p1 + plane * 4 : p1 + plane * 8);
-    const uint8_t * pdd = reinterpret_cast<const uint8_t *>(smp) + plane * 2;
+    const uint8_t * pdd = type == GGML_TYPE_Q4_K ? wbase + repack_align4(plane * 18) :
+                          type == GGML_TYPE_Q5_K ? wbase + repack_align4(plane * 22) :
+                          reinterpret_cast<const uint8_t *>(smp) + plane * 2;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t r   = tid / n_sub;
@@ -1578,9 +1588,9 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_kq_repacked_pack(
     }
     __syncthreads();
     const uint32_t n_rows_blk = rpb * DOWN_R;
-    if (tid < n_rows_blk) {
-        const uint32_t g   = tid / rpb;
-        const uint32_t rr  = tid - g * rpb;
+    for (uint32_t tr = tid; tr < n_rows_blk; tr += 256) {
+        const uint32_t g   = tr / rpb;
+        const uint32_t rr  = tr - g * rpb;
         const uint32_t row = blockIdx.x * rpb * DOWN_R + g * rpb + rr;
         if (row < ne1) {
             float acc = 0.0f;
@@ -2407,7 +2417,7 @@ static __global__ void __launch_bounds__(256, MIN_BLOCKS) mul_mat_vec_q4k_repack
         for (int w2 = 0; w2 < 2; w2++) {
             const uint4    * nib = reinterpret_cast<const uint4 *>(wb[w2]);
             const uint16_t * smp = reinterpret_cast<const uint16_t *>(wb[w2] + (size_t) ne1 * nsp * 16);
-            const uint32_t * ddp = reinterpret_cast<const uint32_t *>(wb[w2] + (size_t) ne1 * nsp * 16 + (size_t) ne1 * nsp * 2);
+            const uint32_t * ddp = reinterpret_cast<const uint32_t *>(wb[w2] + repack_align4((size_t) ne1 * nsp * 18));
 #pragma unroll
             for (int r = 0; r < ROWS; r++) {
                 const int row = row0 + r;
@@ -2442,7 +2452,7 @@ static __global__ void __launch_bounds__(256, MIN_BLOCKS) mul_mat_vec_q4k_repack
         for (int w2 = 0; w2 < 2; w2++) {
             const uint4    * nib = reinterpret_cast<const uint4 *>(wb[w2]);
             const uint16_t * smp = reinterpret_cast<const uint16_t *>(wb[w2] + (size_t) ne1 * nsp * 16);
-            const uint32_t * ddp = reinterpret_cast<const uint32_t *>(wb[w2] + (size_t) ne1 * nsp * 16 + (size_t) ne1 * nsp * 2);
+            const uint32_t * ddp = reinterpret_cast<const uint32_t *>(wb[w2] + repack_align4((size_t) ne1 * nsp * 18));
 #pragma unroll
             for (int r = 0; r < ROWS; r++) {
                 const uint32_t row = (uint32_t) min(row0 + r, (int) ne1 - 1);
@@ -2668,7 +2678,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q4k_repacked_glu16(
         for (int w2 = 0; w2 < 2; w2++) {
             const uint4    * nib = reinterpret_cast<const uint4 *>(wb[w2]);
             const uint16_t * smp = reinterpret_cast<const uint16_t *>(wb[w2] + (size_t) ne1 * nsp * 16);
-            const uint32_t * ddp = reinterpret_cast<const uint32_t *>(wb[w2] + (size_t) ne1 * nsp * 16 + (size_t) ne1 * nsp * 2);
+            const uint32_t * ddp = reinterpret_cast<const uint32_t *>(wb[w2] + repack_align4((size_t) ne1 * nsp * 18));
             const uint4    q  = nib[(size_t) rr * nsp + sb];
             const uint16_t sm = smp[(size_t) rr * nsp + sb];
             const uint32_t dd = ddp[(size_t) rr * n_super + (sb >> 3)];
@@ -2739,7 +2749,7 @@ static __global__ void __launch_bounds__(512) mul_mat_vec_q4k_repacked_glu16_q8(
         for (int w2 = 0; w2 < 2; w2++) {
             const uint4    * nib = reinterpret_cast<const uint4 *>(wb[w2]);
             const uint16_t * smp = reinterpret_cast<const uint16_t *>(wb[w2] + (size_t) ne1 * nsp * 16);
-            const uint32_t * ddp = reinterpret_cast<const uint32_t *>(wb[w2] + (size_t) ne1 * nsp * 16 + (size_t) ne1 * nsp * 2);
+            const uint32_t * ddp = reinterpret_cast<const uint32_t *>(wb[w2] + repack_align4((size_t) ne1 * nsp * 18));
             const uint4    q  = nib[(size_t) row * nsp + sb];
             const uint16_t sm = smp[(size_t) row * nsp + sb];
             const uint32_t dd = ddp[(size_t) row * n_super + (sb >> 3)];
@@ -2835,7 +2845,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q4k_repacked_glu16_ded
         for (int w2 = 0; w2 < 2; w2++) {
             const uint4    * nib = reinterpret_cast<const uint4 *>(wb[w2]);
             const uint16_t * smp = reinterpret_cast<const uint16_t *>(wb[w2] + (size_t) ne1 * nsp * 16);
-            const uint32_t * ddp = reinterpret_cast<const uint32_t *>(wb[w2] + (size_t) ne1 * nsp * 16 + (size_t) ne1 * nsp * 2);
+            const uint32_t * ddp = reinterpret_cast<const uint32_t *>(wb[w2] + repack_align4((size_t) ne1 * nsp * 18));
             q[w2] = nib[(size_t) rr * nsp + sb];
             const uint16_t sm = smp[(size_t) rr * nsp + sb];
             const uint32_t dd = ddp[(size_t) rr * n_super + (sb >> 3)];
@@ -2967,7 +2977,7 @@ static __global__ void __launch_bounds__(256, HAS_IDS ? MMQ_RP_OCC_ID : 2) mmq_g
     const uint16_t * smp = reinterpret_cast<const uint16_t *>(
         wbase + (size_t) ne1 * nsp * 16);
     const uint32_t * ddp = reinterpret_cast<const uint32_t *>(
-        wbase + (size_t) ne1 * nsp * 16 + (size_t) ne1 * nsp * 2);
+        wbase + repack_align4((size_t) ne1 * nsp * 18));
 
     __shared__ uint4      sW [MMQ_RP_BM][MMQ_RP_BK + 1];     // packed nibbles
     __shared__ float2     sWs[MMQ_RP_BM][MMQ_RP_BK + 1];     // (dsc, deff)
@@ -3124,7 +3134,7 @@ static __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(
     const uint32_t n_super = n_sub >> 3;
     const uint4    * nib = reinterpret_cast<const uint4 *>(wbase);
     const uint16_t * smp = reinterpret_cast<const uint16_t *>(wbase + (size_t) ne1 * nsp * 16);
-    const uint32_t * ddp = reinterpret_cast<const uint32_t *>(wbase + (size_t) ne1 * nsp * 16 + (size_t) ne1 * nsp * 2);
+    const uint32_t * ddp = reinterpret_cast<const uint32_t *>(wbase + repack_align4((size_t) ne1 * nsp * 18));
 
     constexpr int NW = BK; // weight (row, kk) items per lane
     __shared__ uint4  sW [64][2 * BK + 1]; // unpacked nibbles (lo, hi) per kk, padded rows
@@ -3284,7 +3294,7 @@ static __global__ void __launch_bounds__(256, HAS_IDS ? MMQ_RP_OCC_ID : 2) mmq_g
     const uint16_t * smp = reinterpret_cast<const uint16_t *>(
         wbase + (size_t) ne1 * nsp * 16 + (size_t) ne1 * nsp * 4);
     const uint32_t * ddp = reinterpret_cast<const uint32_t *>(
-        wbase + (size_t) ne1 * nsp * 16 + (size_t) ne1 * nsp * 4 + (size_t) ne1 * nsp * 2);
+        wbase + repack_align4((size_t) ne1 * nsp * 22));
 
     // int8 weights per (row, sub-block), 5th bit folded in at staging (see the Q5_1 kernel)
     __shared__ __align__(16) int sW8[MMQ_RP_BM][MMQ_RP_BK * 8 + 4]; // 144 B rows: 2-way instead of 16-way bank conflicts (scale rows stay 16 B-aligned, unpadded)
@@ -4860,7 +4870,9 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_kq_repacked_nc(
     const uint8_t * p1 = wbase + plane * 16;
     const uint16_t * smp = reinterpret_cast<const uint16_t *>(
         type == GGML_TYPE_Q4_K ? p1 : type == GGML_TYPE_Q5_K ? p1 + plane * 4 : p1 + plane * 8);
-    const uint8_t * pdd = reinterpret_cast<const uint8_t *>(smp) + plane * 2;
+    const uint8_t * pdd = type == GGML_TYPE_Q4_K ? wbase + repack_align4(plane * 18) :
+                          type == GGML_TYPE_Q5_K ? wbase + repack_align4(plane * 22) :
+                          reinterpret_cast<const uint8_t *>(smp) + plane * 2;
 
     float acc[ROWS][NC];
 #pragma unroll
@@ -4958,6 +4970,17 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_kq_repacked_nc(
                     }
                     acc[r][c] += s0[r] * dx * (float)(idot0 - 32 * xis0)
                                + s1[r] * dx * (float)(idot1 - 32 * xis1);
+                }
+            } else if constexpr (NIB) {
+#pragma unroll
+                for (int r = 0; r < ROWS; r++) {
+                    int idot = 0;
+#pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        idot = ggml_cuda_dp4a(wl[r][j], x[j],     idot);
+                        idot = ggml_cuda_dp4a(wh[r][j], x[j + 4], idot);
+                    }
+                    acc[r][c] += s0[r] * dx * (float) idot;
                 }
             } else {
                 const float sx = __high2float(xb->ds);
@@ -5887,12 +5910,16 @@ bool ggml_cuda_repack_should_fuse_glu(const ggml_tensor * up, const ggml_tensor 
         const ggml_tensor * glu) {
     const ggml_tensor * wu = up->src[0];
     const ggml_tensor * wg = gate->src[0];
+    const ggml_tensor * x  = up->src[1];
     if (wu->buffer == nullptr || wg->buffer == nullptr ||
+        wu->buffer->buft != wg->buffer->buft ||
         !ggml_backend_buft_is_cuda_repack(wu->buffer->buft) ||
         !ggml_backend_buft_is_cuda_repack(wg->buffer->buft)) {
         return false;
     }
-    if (wu->type != wg->type || !ggml_are_same_shape(wu, wg)) {
+    if (wu->type != wg->type || !ggml_are_same_shape(wu, wg) ||
+        x->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32 ||
+        x->nb[0] != sizeof(float) || x->ne[3] != 1) {
         return false;
     }
     // Q8_0 / Q4_0 / IQ family: dense decode only
@@ -5907,10 +5934,14 @@ bool ggml_cuda_repack_should_fuse_glu(const ggml_tensor * up, const ggml_tensor 
     }
     if (up->src[2] != nullptr) { // MUL_MAT_ID: one token, or a few with one shared column per token
         static const bool no_small = getenv("GGML_CUDA_NO_MOE_SMALL") != nullptr;
-        const int64_t n_tokens = up->src[1]->ne[2];
-        return glu->ne[2] == n_tokens && (n_tokens == 1 || (!no_small && n_tokens <= 16 && up->src[1]->ne[1] == 1));
+        const ggml_tensor * ids = up->src[2];
+        const int64_t n_tokens = x->ne[2];
+        return ids->ne[1] == n_tokens && glu->ne[2] == n_tokens && glu->ne[3] == 1 &&
+            glu->nb[1] == (size_t) glu->ne[0] * sizeof(float) &&
+            glu->nb[2] == glu->nb[1] * glu->ne[1] &&
+            (n_tokens == 1 || (!no_small && n_tokens <= 16 && x->ne[1] == 1));
     }
-    return up->src[1]->ne[1] == 1; // dense: one column
+    return x->ne[1] == 1 && x->ne[2] == 1 && ggml_is_contiguous(glu); // dense: one column, single slice
 }
 
 bool ggml_cuda_mul_mat_id_repacked_down_reduce(ggml_backend_cuda_context & ctx,
@@ -6088,6 +6119,9 @@ void ggml_cuda_mul_mat_repacked_fused_glu(ggml_backend_cuda_context & ctx,
                     ids_d, expert_stride, xs_eff, dst_s1, yq, (uint32_t) yq_stride);
                 return;
             }
+            if (yq != nullptr) {
+                ggml_cuda_repack_xq_invalidate(ctx, dst, true);
+            }
         }
         const dim3 grid16((ne01 + 15) / 16, n_assign, 1);
         mul_mat_vec_q4k_repacked_glu16<5><<<grid16, 256, 0, stream>>>(wu, wg, xq, dst_d, (uint32_t) ne01, glu_op,
@@ -6215,10 +6249,16 @@ static ggml_backend_buffer_t ggml_backend_cuda_repack_buffer_type_alloc_buffer(
         return nullptr;
     }
 
-    buffer->buft              = buft;
-    buffer->iface.set_tensor  = ggml_backend_cuda_repack_buffer_set_tensor;
-    buffer->iface.get_tensor  = ggml_backend_cuda_repack_buffer_get_tensor;
-    buffer->iface.cpy_tensor  = nullptr;
+    buffer->buft                 = buft;
+    buffer->iface.init_tensor    = nullptr;
+    buffer->iface.set_tensor     = ggml_backend_cuda_repack_buffer_set_tensor;
+    buffer->iface.get_tensor     = ggml_backend_cuda_repack_buffer_get_tensor;
+    buffer->iface.set_tensor_2d  = nullptr;
+    buffer->iface.get_tensor_2d  = nullptr;
+    buffer->iface.set_tensor_n   = nullptr;
+    buffer->iface.get_tensor_n   = nullptr;
+    buffer->iface.cpy_tensor     = nullptr;
+    buffer->iface.cpy_tensor_n   = nullptr;
     return buffer;
 }
 

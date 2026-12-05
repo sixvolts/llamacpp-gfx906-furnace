@@ -23,8 +23,8 @@ static __device__ __forceinline__ void loop_ctl_mix_one(const float f, const flo
 }
 
 static __global__ void loop_ctl_mix_f32(
-        const float * __restrict__ f, const float * __restrict__ g, const float * __restrict__ cur,
-        const float * __restrict__ msg, float * __restrict__ dst, const int64_t k) {
+        const float * f, const float * __restrict__ g, const float * cur,
+        const float * msg, float * dst, const int64_t k) {
     const int64_t i = (int64_t) blockDim.x*blockIdx.x + threadIdx.x;
     if (i >= k) {
         return;

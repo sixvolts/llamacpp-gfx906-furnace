@@ -1143,7 +1143,9 @@ static bool ggml_cuda_flash_attn_ext_decode(ggml_backend_cuda_context & ctx, ggm
     const ggml_tensor * mask = dst->src[3];
 
     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
-    if (disabled || mask == nullptr || n_kv_max <= 0 || dst->src[4] != nullptr) {
+    if (disabled || mask == nullptr || n_kv_max <= 0 || dst->src[4] != nullptr || dst->src[5] != nullptr ||
+            ggml_flash_attn_ext_has_indexed_bias(dst) ||
+            ggml_cuda_info().devices[ctx.device].warp_size != 64) {
         return false;
     }
 
@@ -1177,7 +1179,9 @@ static bool ggml_cuda_flash_attn_ext_decode(ggml_backend_cuda_context & ctx, ggm
             dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
             max_bias != 0.0f || logit_softcap != 0.0f || K->ne[2] != V->ne[2] || V->ne[0] != D || Q->ne[0] != D ||
             (D != 128 && D != 256) || G*K->ne[2] != Q->ne[2] || (G != 8 && G != 12 && G != 16) ||
-            Q->nb[0] != sizeof(float) || Q->nb[2] % 16 != 0 || ((uintptr_t) Q->data) % 16 != 0 || K->nb[0] != sizeof(half) || V->nb[0] != sizeof(half) || mask->nb[0] != sizeof(half) ||
+            Q->nb[0] != sizeof(float) || Q->nb[2] % 16 != 0 || ((uintptr_t) Q->data) % 16 != 0 ||
+            ((uintptr_t) K->data) % 16 != 0 ||
+            K->nb[0] != sizeof(half) || V->nb[0] != sizeof(half) || mask->nb[0] != sizeof(half) ||
             K->nb[1] % 16 != 0 || K->nb[2] % 16 != 0 || K->nb[3] % 16 != 0 || V->nb[3] % 2 != 0 || mask->ne[0] < K->ne[1]) {
         return false;
     }
@@ -1299,7 +1303,9 @@ static bool ggml_cuda_flash_attn_ext_gather(ggml_backend_cuda_context & ctx, ggm
     const ggml_tensor * mask = dst->src[3];
 
     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
-    if (disabled || mask == nullptr || n_kv_max <= 0) {
+    if (disabled || mask == nullptr || n_kv_max <= 0 || dst->src[5] != nullptr ||
+            ggml_flash_attn_ext_has_indexed_bias(dst) ||
+            ggml_cuda_info().devices[ctx.device].warp_size != 64) {
         return false;
     }
 
@@ -1316,6 +1322,7 @@ static bool ggml_cuda_flash_attn_ext_gather(ggml_backend_cuda_context & ctx, ggm
             max_bias != 0.0f || logit_softcap != 0.0f || K->ne[2] != V->ne[2] ||
             K->nb[0] != sizeof(half) || V->nb[0] != sizeof(half) || mask->nb[0] != sizeof(half) ||
             (K->ne[0]*sizeof(half)) % 16 != 0 || (V->ne[0]*sizeof(half)) % 16 != 0 ||
+            ((uintptr_t) K->data) % 16 != 0 || ((uintptr_t) V->data) % 16 != 0 ||
             K->nb[1] % 16 != 0 || K->nb[2] % 16 != 0 || V->nb[1] % 16 != 0 || V->nb[2] % 16 != 0 ||
             K->ne[1] < 2*n_sel || mask->ne[0] < K->ne[1]) {
         return false;
@@ -1348,18 +1355,24 @@ static bool ggml_cuda_flash_attn_ext_gather(ggml_backend_cuda_context & ctx, ggm
     ggml_tensor Vt = *V;
     ggml_tensor Mt = *mask;
 
+    Kt.view_src  = nullptr;
+    Kt.view_offs = 0;
     Kt.data  = Kg.get();
     Kt.ne[1] = n_sel;
     Kt.nb[1] = (size_t) n_head*row_k;
     Kt.nb[2] = row_k;
     Kt.nb[3] = Kt.nb[1]*n_sel;
 
+    Vt.view_src  = nullptr;
+    Vt.view_offs = 0;
     Vt.data  = Vg.get();
     Vt.ne[1] = n_sel;
     Vt.nb[1] = (size_t) n_head*row_v;
     Vt.nb[2] = row_v;
     Vt.nb[3] = Vt.nb[1]*n_sel;
 
+    Mt.view_src  = nullptr;
+    Mt.view_offs = 0;
     Mt.data  = maskg.get();
     Mt.ne[0] = n_sel;
     Mt.nb[1] = n_sel*sizeof(half);

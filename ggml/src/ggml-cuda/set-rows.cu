@@ -425,8 +425,8 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
 template <typename idx_t>
 static __global__ void k_set_rows_kv_rms(const ggml_cuda_set_rows_kv_rms_args a) {
-    const int h   = blockIdx.x;
-    const int t   = blockIdx.y;
+    const int t   = blockIdx.x;
+    const int h   = blockIdx.y;
     const int tid = threadIdx.x;
     const int n4  = a.d / 4;
 
@@ -468,8 +468,8 @@ static __global__ void k_set_rows_kv_rms(const ggml_cuda_set_rows_kv_rms_args a)
 }
 
 void ggml_cuda_op_set_rows_kv_rms(ggml_backend_cuda_context & ctx, const ggml_cuda_set_rows_kv_rms_args & a) {
-    GGML_ASSERT(a.d % 4 == 0 && a.d <= 128 && a.nh >= 1 && a.ntok >= 1);
-    const dim3 grid(a.nh, a.ntok, 1);
+    GGML_ASSERT(a.d % 4 == 0 && a.d <= 128 && a.nh >= 1 && a.nh <= 65535 && a.ntok >= 1);
+    const dim3 grid(a.ntok, a.nh, 1);
     if (a.idx_i64) {
         k_set_rows_kv_rms<int64_t><<<grid, 32, 0, ctx.stream()>>>(a);
     } else {

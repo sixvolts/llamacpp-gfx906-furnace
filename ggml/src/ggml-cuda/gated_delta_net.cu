@@ -723,7 +723,7 @@ bool ggml_cuda_gdn_state_gather_elidable(const ggml_cgraph * cgraph, const ggml_
             if (!after_gr) {
                 continue;
             }
-            if (n->view_src == nullptr && n->data != nullptr) {
+            if (!ggml_cuda_is_view_or_noop_public(n) && n->data != nullptr) {
                 const char * a0 = (const char *) n->data;
                 const char * a1 = a0 + ggml_nbytes(n);
                 if (a0 < i1 && i0 < a1) {
@@ -736,13 +736,11 @@ bool ggml_cuda_gdn_state_gather_elidable(const ggml_cgraph * cgraph, const ggml_
         }
     }
     // The fused cache write-back stores sequence a's state into row kv_head + a in the same launch that
-    // reads sequence b's state from row state_rows[b]. Fresh sequences all read the zero row rs_z, which
-    // is one of their destination rows, so a prompt ubatch with several sequences read a state another
-    // block was overwriting (multi-sequence batches were not reproducible). Decode ubatches read each
-    // sequence's own row (or a rollback snapshot), so they keep the elision.
-    const int64_t n_seq_tokens = user->src[2]->ne[2];
-    const int64_t n_seqs       = user->src[2]->ne[3];
-    return n_seqs == 1 || n_seq_tokens == 1;
+    // reads sequence b's state from row state_rows[b]. With n_seqs > 1 (e.g. multi-sequence prompts,
+    // shared prefixes, or rollback slots), state_rows[b] can alias another sequence's destination row,
+    // creating a cross-block read/write race. Restrict elision to single-sequence batches.
+    const int64_t n_seqs = user->src[2]->ne[3];
+    return n_seqs == 1;
 }
 
 static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tensor * dst) {
@@ -828,7 +826,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
     int64_t         state_row_stride = 0;
     {
         const ggml_tensor * gr = gdn_state_root(src_state);
-        if (cgraph != nullptr && gr != src_state && ggml_cuda_gdn_state_gather_elidable(cgraph, gr)) {
+        if (cgraph != nullptr && gr->op == GGML_OP_GET_ROWS && ggml_cuda_gdn_state_gather_elidable(cgraph, gr)) {
             s_d              = (const float *) gr->src[0]->data;
             state_rows       = (const int32_t *) gr->src[1]->data;
             state_row_stride = gr->src[0]->nb[1] / sizeof(float);
