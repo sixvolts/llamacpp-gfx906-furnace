@@ -998,6 +998,12 @@ void llama_context::sched_reserve() {
 
     const int64_t t_end_us = ggml_time_us();
 
+    // pinned staging for the async graph inputs, allocated at load rather than inside the first prompt
+    if (cparams.pipeline_parallel) {
+        ggml_backend_sched_set_input_async(sched.get(), true);
+        ggml_backend_sched_set_input_async(sched.get(), false);
+    }
+
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 }
@@ -1926,6 +1932,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
+
+    // async graph-input copies let the devices of a layer split overlap consecutive ubatches of a prompt;
+    // single-token and verify steps run the devices one after another anyway and decode measured slower
+    // with them, so those keep the synchronous copies.
+    // LLAMA_ASYNC_INPUT_MIN_TOKENS sets the ubatch size from which they are used (64)
+    static const uint32_t async_min = getenv("LLAMA_ASYNC_INPUT_MIN_TOKENS") ? (uint32_t) atoi(getenv("LLAMA_ASYNC_INPUT_MIN_TOKENS")) : 64;
+    ggml_backend_sched_set_input_async(sched.get(), cparams.pipeline_parallel && ubatch.n_tokens >= async_min);
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {

@@ -1622,7 +1622,10 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
 }
 
 bool llama_model_loader::read_instead_of_map() {
-    if (!use_mmap || !lazy.any()) {
+#ifndef __linux__
+    return false;
+#else
+    if (no_alloc || !use_mmap || !lazy.any()) {
         return false;
     }
     static const bool off = getenv("LLAMA_LAZY_PREFETCH") != nullptr && atoi(getenv("LLAMA_LAZY_PREFETCH")) == 0;
@@ -1646,14 +1649,16 @@ bool llama_model_loader::read_instead_of_map() {
     use_mmap        = false;
     drop_read_pages = true;
     return true;
+#endif
 }
 
 // read the lazy rows into the page cache in the background: they are gathered at random, so a row that is not in RAM
 // costs one disk read during prompt processing
-void llama_model_loader::prefetch_lazy() const {
-    if (!drop_read_pages) {
+void llama_model_loader::prefetch_lazy() {
+    if (!drop_read_pages || prefetched_lazy) {
         return;
     }
+    prefetched_lazy = true;
     size_t total = 0;
     for (uint32_t idx = 0; idx < mappings.size(); idx++) {
         for (const auto & r : lazy.for_file(idx)) {
@@ -1672,6 +1677,43 @@ void llama_model_loader::prefetch_lazy() const {
             }
         }
         fclose(f);
+    }
+    // honor cgroup v2 MemoryMax along the ancestor chain (page cache counts toward it)
+    std::string cg_path;
+    if (FILE * f = fopen("/proc/self/cgroup", "r")) {
+        char line[512];
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, "0::", 3) == 0) {
+                cg_path = line + 3;
+                while (!cg_path.empty() && (cg_path.back() == '\n' || cg_path.back() == '\r')) {
+                    cg_path.pop_back();
+                }
+                break;
+            }
+        }
+        fclose(f);
+    }
+    auto read_u64 = [](const std::string & path, unsigned long long & val) {
+        FILE * f = fopen(path.c_str(), "r");
+        if (!f) {
+            return false;
+        }
+        const bool ok = fscanf(f, "%llu", &val) == 1;
+        fclose(f);
+        return ok;
+    };
+    while (!cg_path.empty() && cg_path != "/") {
+        const std::string dir = "/sys/fs/cgroup" + cg_path;
+        unsigned long long max_b = 0, cur_b = 0;
+        if (read_u64(dir + "/memory.max", max_b) && read_u64(dir + "/memory.current", cur_b)) {
+            const size_t rem = max_b > cur_b ? (size_t) (max_b - cur_b) : 0;
+            avail = std::min(avail, rem);
+        }
+        const size_t slash = cg_path.rfind('/');
+        if (slash == std::string::npos || slash == 0) {
+            break;
+        }
+        cg_path.resize(slash);
     }
 #endif
     if (total > avail / 10 * 9) {
@@ -2030,8 +2072,8 @@ bool llama_model_loader::load_all_data(
 
     // check if this is the last call and do final cleanup
     if (size_done >= size_data) {
-        // unmap offloaded tensors and metadata
-        if (use_mmap) {
+        // unmap offloaded tensors and metadata (including non-lazy shards when read_instead_of_map() switched use_mmap off)
+        if (use_mmap || drop_read_pages) {
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
                 const auto & mmap_used = mmaps_used.at(idx);
                 auto & mapping = mappings.at(idx);
@@ -2041,12 +2083,12 @@ bool llama_model_loader::load_all_data(
                 }
             }
         }
-        prefetch_lazy();
-        if (progress_callback) {
+        if (progress_callback && !progress_callback(1.0f, progress_callback_user_data)) {
             // Even though the model is done loading, we still honor
             // cancellation since we need to free allocations.
-            return progress_callback(1.0f, progress_callback_user_data);
+            return false;
         }
+        prefetch_lazy();
     }
 
     return true;

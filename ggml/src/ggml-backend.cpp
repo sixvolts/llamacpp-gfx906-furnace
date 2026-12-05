@@ -1215,9 +1215,42 @@ struct ggml_backend_sched_tp_tensor_meta {
 
 struct ggml_backend_sched_tp_saved_ub {
     int turboprefill;
+    struct ggml_context * sched_ctx;
+    int n_splits;
     std::vector<uint8_t> start_slot;
     std::vector<std::vector<ggml_backend_sched_tp_info_entry>> info_banks;
     std::vector<ggml_backend_sched_tp_tensor_meta> metas;
+};
+
+struct ggml_backend_sched_tp_state {
+    std::vector<ggml_backend_event_t> compute_done_events;
+    std::vector<ggml_backend_event_t> d2h_done_events;
+    std::vector<ggml_backend_event_t> h2d_ready_events;
+    std::vector<int>                  event_backend_ids;
+    std::vector<bool> compute_started;
+    std::vector<bool> d2h_started;
+    std::vector<bool> h2d_started;
+    std::vector<bool> h2d_ready_recorded;
+
+    void free_events() {
+        for (auto ev : compute_done_events) {
+            if (ev != nullptr) ggml_backend_event_free(ev);
+        }
+        for (auto ev : d2h_done_events) {
+            if (ev != nullptr) ggml_backend_event_free(ev);
+        }
+        for (auto ev : h2d_ready_events) {
+            if (ev != nullptr) ggml_backend_event_free(ev);
+        }
+        compute_done_events.clear();
+        d2h_done_events.clear();
+        h2d_ready_events.clear();
+        event_backend_ids.clear();
+    }
+
+    ~ggml_backend_sched_tp_state() {
+        free_events();
+    }
 };
 
 enum ggml_backend_sched_tp_phase {
@@ -1270,6 +1303,7 @@ struct ggml_backend_sched {
     std::vector<uint8_t> * tp_ram_slots;
     int tp_ram_slots_count;
     std::vector<ggml_backend_sched_tp_saved_ub> * tp_saved_ubs;
+    ggml_backend_sched_tp_state * tp_state;
     int64_t tp_series_begin_us;
 
     struct ggml_context * ctx;
@@ -2178,13 +2212,21 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 // allocates the staging of every copy slot of a device backend once; pinned memory only, since the
 // runtime stages a copy from pageable memory synchronously (and pins it behind our back)
 static void ggml_backend_sched_input_stage_alloc(ggml_backend_sched_t sched, int backend_id) {
-    static const size_t stage_size = (getenv("GGML_SCHED_INPUT_STAGE_MB") ? (size_t) atoll(getenv("GGML_SCHED_INPUT_STAGE_MB")) : 256) << 20;
+    static const size_t stage_size = []() -> size_t {
+        const char * env = getenv("GGML_SCHED_INPUT_STAGE_MB");
+        if (env == nullptr) {
+            return (size_t) 256 << 20;
+        }
+        const long long mb = atoll(env);
+        return mb > 0 && mb <= 4096 ? ((size_t) mb << 20) : 0;
+    }();
 
     static const bool disabled = getenv("GGML_SCHED_SYNC_INPUTS") != nullptr;
 
     ggml_backend_t     backend = sched->backends[backend_id];
     ggml_backend_dev_t dev     = ggml_backend_get_device(backend);
-    if (disabled || backend->iface.set_tensor_async == NULL || dev == NULL || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+    if (disabled || stage_size == 0 || sched->n_copies <= 1 ||
+            backend->iface.set_tensor_async == NULL || dev == NULL || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
         sched->input_stage_failed[backend_id] = true;
         return;
     }
@@ -2228,8 +2270,10 @@ static bool ggml_backend_sched_copy_input_async(ggml_backend_sched_t sched, int 
     ggml_backend_buffer_t stage = sched->input_stage[backend_id][c];
 
     const size_t nbytes = ggml_nbytes(input);
+    const size_t padded = GGML_PAD(nbytes, 256);
+    const size_t cap    = ggml_backend_buffer_get_size(stage);
     size_t &     off    = sched->input_stage_off[backend_id];
-    if (off + nbytes > ggml_backend_buffer_get_size(stage)) {
+    if (padded < nbytes || off > cap || padded > cap - off) {
         sched->n_input_sync++;
         return false;
     }
@@ -2243,7 +2287,7 @@ static bool ggml_backend_sched_copy_input_async(ggml_backend_sched_t sched, int 
     memcpy(dst, input->data, nbytes);
     // stream order puts the copy after the compute that last read input_cpy
     ggml_backend_tensor_set_async(backend, input_cpy, dst, 0, nbytes);
-    off += GGML_PAD(nbytes, 256);
+    off += padded;
 
     return true;
 }
@@ -2520,6 +2564,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     auto capture_turboprefill_ub = [&](int ub_id) -> ggml_backend_sched_tp_saved_ub {
         ggml_backend_sched_tp_saved_ub saved;
         saved.turboprefill = ub_id > 0 ? ub_id : -ub_id;
+        saved.sched_ctx    = sched->ctx;
+        saved.n_splits     = sched->n_splits;
         saved.info_banks.resize(sched->n_splits);
 
         capture_tensor_tree_meta(saved.metas);
@@ -2609,44 +2655,46 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         const int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
 
-        static ggml_backend_sched_t tp_sched = nullptr;
-        static std::vector<ggml_backend_event_t> compute_done_events;
-        static std::vector<ggml_backend_event_t> d2h_done_events;
-        static std::vector<ggml_backend_event_t> h2d_ready_events;
-        static std::vector<bool> compute_started;
-        static std::vector<bool> d2h_started;
-        static std::vector<bool> h2d_started;
-        static std::vector<bool> h2d_ready_recorded;
-
-        if (tp_sched != sched || (int) compute_done_events.size() < sched->n_splits) {
-            for (auto ev : compute_done_events) {
-                if (ev != nullptr) ggml_backend_event_free(ev);
+        if (sched->tp_state == nullptr) {
+            sched->tp_state = new ggml_backend_sched_tp_state();
+        }
+        auto & tp = *sched->tp_state;
+        bool need_reinit = (int) tp.compute_done_events.size() < sched->n_splits ||
+            (int) tp.event_backend_ids.size() < sched->n_splits;
+        for (int i = 0; !need_reinit && i < sched->n_splits; ++i) {
+            if (tp.event_backend_ids[i] != splits[i].backend_id) {
+                need_reinit = true;
             }
-            for (auto ev : d2h_done_events) {
-                if (ev != nullptr) ggml_backend_event_free(ev);
-            }
-            for (auto ev : h2d_ready_events) {
-                if (ev != nullptr) ggml_backend_event_free(ev);
-            }
-            tp_sched = sched;
-            compute_done_events.assign(sched->n_splits, nullptr);
-            d2h_done_events.assign(sched->n_splits, nullptr);
-            h2d_ready_events.assign(sched->n_splits, nullptr);
-            compute_started.assign(sched->n_splits, false);
-            d2h_started.assign(sched->n_splits, false);
-            h2d_started.assign(sched->n_splits, false);
-            h2d_ready_recorded.assign(sched->n_splits, false);
+        }
+        if (need_reinit) {
+            tp.free_events();
+            tp.compute_done_events.assign(sched->n_splits, nullptr);
+            tp.d2h_done_events.assign(sched->n_splits, nullptr);
+            tp.h2d_ready_events.assign(sched->n_splits, nullptr);
+            tp.event_backend_ids.assign(sched->n_splits, -1);
+            tp.compute_started.assign(sched->n_splits, false);
+            tp.d2h_started.assign(sched->n_splits, false);
+            tp.h2d_started.assign(sched->n_splits, false);
+            tp.h2d_ready_recorded.assign(sched->n_splits, false);
 
             for (int i = 0; i < sched->n_splits; ++i) {
                 const int backend_id = splits[i].backend_id;
                 ggml_backend_t backend = sched->backends[backend_id];
                 ggml_backend_dev_t dev = ggml_backend_get_device(backend);
 
-                compute_done_events[i] = ggml_backend_event_new(dev);
-                d2h_done_events[i]     = ggml_backend_event_new(dev);
-                h2d_ready_events[i]    = ggml_backend_event_new(dev);
+                tp.event_backend_ids[i]   = backend_id;
+                tp.compute_done_events[i] = ggml_backend_event_new(dev);
+                tp.d2h_done_events[i]     = ggml_backend_event_new(dev);
+                tp.h2d_ready_events[i]    = ggml_backend_event_new(dev);
             }
         }
+        auto & compute_done_events = tp.compute_done_events;
+        auto & d2h_done_events     = tp.d2h_done_events;
+        auto & h2d_ready_events    = tp.h2d_ready_events;
+        auto & compute_started     = tp.compute_started;
+        auto & d2h_started         = tp.d2h_started;
+        auto & h2d_started         = tp.h2d_started;
+        auto & h2d_ready_recorded  = tp.h2d_ready_recorded;
 
         if (phase == TP_PHASE_PREPARE_H2D && split_id == 0 && saved.turboprefill == 1) {
             compute_started.assign(sched->n_splits, false);
@@ -2818,6 +2866,15 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         if (turboprefill_stage > 0) {
             return GGML_STATUS_SUCCESS;
         }
+        // saved.metas holds raw ggml_tensor * pointers into sched->ctx and graph contexts;
+        // if any deferred ubatch rebuilt sched->ctx or changed n_splits, those pointers are stale.
+        for (const auto & saved : saved_ubs) {
+            if (saved.sched_ctx != sched->ctx || saved.n_splits != sched->n_splits) {
+                GGML_LOG_ERROR("%s: TurboPrefill aborted: graph/scheduler context changed across deferred ubatches\n", __func__);
+                saved_ubs.clear();
+                return GGML_STATUS_FAILED;
+            }
+        }
         std::vector<ggml_backend_sched_tp_tensor_meta> current_metas;
         capture_tensor_tree_meta(current_metas);
 
@@ -2867,6 +2924,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         TP_PHASE_PREPARE_H2D);
                 if (split_status != GGML_STATUS_SUCCESS) {
                     ggml_backend_sched_tp_apply_tensor_metas(current_metas);
+                    saved_ubs.clear();
                     return split_status;
                 }
             }
@@ -2885,6 +2943,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         TP_PHASE_COMPUTE);
                 if (split_status != GGML_STATUS_SUCCESS) {
                     ggml_backend_sched_tp_apply_tensor_metas(current_metas);
+                    saved_ubs.clear();
                     return split_status;
                 }
             }
@@ -2903,6 +2962,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         TP_PHASE_STORE);
                 if (split_status != GGML_STATUS_SUCCESS) {
                     ggml_backend_sched_tp_apply_tensor_metas(current_metas);
+                    saved_ubs.clear();
                     return split_status;
                 }
             }
@@ -3030,6 +3090,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched->graph.leafs);
     delete[] sched->tp_ram_slots;
     delete sched->tp_saved_ubs;
+    delete sched->tp_state;
     free(sched);
 }
 

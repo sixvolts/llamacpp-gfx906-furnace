@@ -1152,7 +1152,7 @@ static ggml_cuda_bounce_buffer * ggml_cuda_get_bounce(int device) {
     return &b;
 }
 
-static bool ggml_cuda_bounce_h2d(int device, void * dst, const void * src, size_t size) {
+bool ggml_cuda_bounce_h2d(int device, void * dst, const void * src, size_t size) {
     ggml_cuda_bounce_buffer * b = ggml_cuda_get_bounce(device);
     if (b == nullptr) {
         return false;
@@ -7376,6 +7376,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     ggml_tensor * node = cgraph->nodes[i];
 
     if (ggml_cuda_fusion_off_at(node)) {
+        if (node->op == GGML_OP_SSM_CONV) {
+            ggml_cuda_flush_conv_store(cuda_ctx, node);
+        }
         return 0;
     }
 
@@ -8987,7 +8990,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     // matvec is taken only if nothing in between touches its output memory or writes the activation. GCN only (tested
     // on gfx906).
     // Last in ggml_cuda_try_fuse, so that the fusions starting at the first matvec are tried before.
-    if (cuda_ctx->mmvq_multi_pending.empty() && ggml_cuda_mmvq_multi_ok(node, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+    if (cuda_ctx->mmvq_multi_pending.empty() &&
+            cuda_ctx->stream_context().concurrent_events.empty() &&
+            ggml_cuda_mmvq_multi_ok(node, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
         const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
         const auto range_overlap = [](const ggml_tensor * t, const char * d0, const char * d1) {
             if (t == nullptr || t->data == nullptr || t->buffer == nullptr) {
@@ -9004,7 +9009,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         for (int c = 0; c < nj; ++c) {
             const int j = js[c];
             ggml_tensor * b = cgraph->nodes[j];
-            if (!ggml_cuda_mmvq_multi_ok(b, cc)) {
+            if (!ggml_cuda_mmvq_multi_ok(b, cc) || b->buffer == nullptr || b->data == nullptr) {
                 continue;
             }
             const char * d0 = (const char *) b->data;
@@ -9293,6 +9298,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 ggml_cuda_repack_xq_invalidate(*cuda_ctx, node);
+                cuda_ctx->q8_1_cache.invalidate(node);
                 cuda_ctx->cur_cgraph = cgraph;
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
                 if (nodes_to_skip < 0) {
@@ -9301,7 +9307,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 if (nodes_to_skip != 0) {
                     for (int j = 1; j <= nodes_to_skip; ++j) {
-                        ggml_cuda_repack_xq_invalidate(*cuda_ctx, cgraph->nodes[i + j], false, cgraph->nodes[i + nodes_to_skip]);
+                        ggml_tensor * skipped = cgraph->nodes[i + j];
+                        ggml_cuda_repack_xq_invalidate(*cuda_ctx, skipped, false, cgraph->nodes[i + nodes_to_skip]);
+                        cuda_ctx->q8_1_cache.invalidate(skipped);
+                        if (!cuda_ctx->mmvq_multi_pending.empty()) {
+                            auto & pend = cuda_ctx->mmvq_multi_pending;
+                            pend.erase(std::remove(pend.begin(), pend.end(), skipped), pend.end());
+                        }
                     }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
@@ -9322,6 +9334,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (node->src[j] != nullptr) {
                         assert(node->src[j]->buffer);
                         assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
+                               ggml_backend_buft_is_cuda_repack(node->src[j]->buffer->buft) ||
                                (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
                     }
                 }
@@ -10262,6 +10275,9 @@ static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_back
     // no-P2P MI50s can pipeline -- cross-GPU copies still fall back to host
     // staging under NO_PEER_COPY, the events only synchronize the stages.
     bool events = true;
+#ifdef GGML_CUDA_NO_PEER_COPY
+    events = getenv("GGML_CUDA_NO_EVENTS") == nullptr;
+#endif
 
     props->caps = {
         /* .async                 = */ true,

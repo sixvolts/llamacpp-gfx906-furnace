@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
+#include <atomic>
 #include <thread>
 #include <vector>
 
@@ -710,7 +711,6 @@ struct llama_mmap::impl {
     impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
         size = file->size();
         int fd = file->file_id();
-        own_fd = dup(fd);
         int flags = MAP_SHARED;
         if (numa) { prefetch = 0; }
 #ifdef __linux__
@@ -724,6 +724,9 @@ struct llama_mmap::impl {
         addr = mmap(NULL, file->size(), PROT_READ, flags, fd, 0);
         if (addr == MAP_FAILED) {
             throw std::runtime_error(format("mmap failed: %s", strerror(errno)));
+        }
+        if (!lazy_ranges.empty()) {
+            own_fd = dup(fd);
         }
 
         // page-aligned madvise over [beg, end), clamped to the file
@@ -828,29 +831,37 @@ struct llama_mmap::impl {
     }
 
     void prefetch_async(const llama_mmap::ranges & rs) {
-        if (own_fd < 0 || rs.empty()) {
+        if (own_fd < 0 || rs.empty() || prefetch_thread.joinable()) {
             return;
         }
-        const int fd = dup(own_fd);
-        if (fd < 0) {
-            return;
-        }
+        prefetch_stop.store(false, std::memory_order_relaxed);
         // plain reads: POSIX_FADV_WILLNEED is best effort and gives up quietly under memory pressure
-        std::thread([fd, rs]() {
+        prefetch_thread = std::thread([this, rs]() {
             const size_t chunk = 8u << 20;
             std::vector<char> buf(chunk);
             for (const auto & r : rs) {
-                for (size_t off = r.first; off < r.second; off += chunk) {
-                    if (pread(fd, buf.data(), std::min(chunk, r.second - off), off) <= 0) {
+                for (size_t off = r.first; off < r.second && !prefetch_stop.load(std::memory_order_relaxed); ) {
+                    const ssize_t n = pread(own_fd, buf.data(), std::min(chunk, r.second - off), off);
+                    if (n < 0) {
+                        if (errno == EINTR) {
+                            continue;
+                        }
                         break;
                     }
+                    if (n == 0) {
+                        break;
+                    }
+                    off += (size_t) n;
                 }
             }
-            close(fd);
-        }).detach();
+        });
     }
 
     ~impl() {
+        prefetch_stop.store(true, std::memory_order_relaxed);
+        if (prefetch_thread.joinable()) {
+            prefetch_thread.join();
+        }
         for (const auto & frag : mapped_fragments) {
             if (munmap((char *) addr + frag.first, frag.second - frag.first)) {
                 LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
@@ -862,6 +873,8 @@ struct llama_mmap::impl {
     }
 
     int own_fd = -1;
+    std::thread prefetch_thread;
+    std::atomic<bool> prefetch_stop { false };
 #elif defined(_WIN32)
     HANDLE hMapping = nullptr;
 

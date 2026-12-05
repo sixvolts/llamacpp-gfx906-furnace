@@ -528,13 +528,23 @@ int ggml_cuda_try_conv_step_fusion(ggml_backend_cuda_context & ctx, const ggml_c
     // the rollback slots of the concat (n_rs_seq > 0) after the tail CPYs; thread c writes channel c of every slot
     // after reading channel c of the cache, as for the CPYs
     static const bool no_slots = getenv("GGML_CUDA_NO_CONV_SLOTS_FUSION") != nullptr;
+    const ggml_tensor * sl_dst = nullptr;
+    auto tensor_span = [](const ggml_tensor * t) -> size_t {
+        size_t span = ggml_type_size(t->type);
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            if (t->ne[d] > 1) {
+                span += (size_t) (t->ne[d] - 1) * t->nb[d];
+            }
+        }
+        return std::max(span, ggml_nbytes(t));
+    };
     if (!no_slots) {
         ggml_cuda_conv_slots sl;
         const int l2 = ggml_cuda_match_conv_slots(cgraph, last + 1, cat, sl);
         const ggml_tensor * d = sl.dst;
-        auto ovl = [](const ggml_tensor * p, const ggml_tensor * q) {
-            const char * p0 = (const char *) p->data; const char * p1 = p0 + ggml_nbytes(p);
-            const char * q0 = (const char *) q->data; const char * q1 = q0 + ggml_nbytes(q);
+        auto ovl = [&](const ggml_tensor * p, const ggml_tensor * q) {
+            const char * p0 = (const char *) p->data; const char * p1 = p0 + tensor_span(p);
+            const char * q0 = (const char *) q->data; const char * q1 = q0 + tensor_span(q);
             return p0 < q1 && q0 < p1;
         };
         if (l2 > 0 && sl.n_cols == SC && d->nb[2] == (size_t) SC * sizeof(float) && d->ne[2] == C && d->ne[3] == ns &&
@@ -545,6 +555,7 @@ int ggml_cuda_try_conv_step_fusion(ggml_backend_cuda_context & ctx, const ggml_c
             a.sl_nb3  = d->nb[3];
             a.sl_win0 = (int) sl.win0;
             a.sl_kw   = sl.kw;
+            sl_dst    = d;
             last      = l2;
         }
     }
@@ -567,19 +578,24 @@ int ggml_cuda_try_conv_step_fusion(ggml_backend_cuda_context & ctx, const ggml_c
             // other threads still read x, the state and the concat while one writes y: no overlap allowed
             auto ovl = [&](const ggml_tensor * t) {
                 const char * a0 = (const char *) silu->data; const char * a1 = a0 + ggml_nbytes(silu);
-                const char * b0 = (const char *) t->data;    const char * b1 = b0 + ggml_nbytes(t);
+                const char * b0 = (const char *) t->data;    const char * b1 = b0 + tensor_span(t);
                 return a0 < b1 && b0 < a1;
             };
             // y on top of x is fine when the layouts match: each thread then overwrites only elements it has read
             const bool x_alias = silu->data == x->data && x->nb[0] == (size_t) C * sizeof(float) && x->nb[1] == sizeof(float) &&
                 x->nb[2] == (size_t) T * C * sizeof(float);
             bool clash = (ovl(x) && !x_alias) || ovl(cat) || ovl(w) || (a.cache == nullptr && ovl(s0));
-            if (a.sl != nullptr) {
-                const char * d0 = a.sl; const char * a0 = (const char *) silu->data;
-                clash = clash || (a0 < d0 + ggml_nbytes(cgraph->nodes[last]) && d0 < a0 + ggml_nbytes(silu));
+            if (sl_dst != nullptr) {
+                clash = clash || ovl(sl_dst);
             }
             if (a.cache != nullptr) {
                 clash = clash || ovl(gr->src[0]) || ovl(gr->src[1]);
+            }
+            for (int c = 0; c < a.n_cpy && !clash; ++c) {
+                const char * d0 = a.cpy[c].dst;
+                const size_t d_span = (ns > 1 ? (size_t) (ns - 1) * a.cpy[c].dst_nb1 : 0) + (size_t) SC * C * sizeof(float);
+                const char * a0 = (const char *) silu->data;
+                clash = clash || (a0 < d0 + d_span && d0 < a0 + ggml_nbytes(silu));
             }
             if (!clash) {
                 a.conv_w     = (const float *) w->data;
@@ -591,6 +607,7 @@ int ggml_cuda_try_conv_step_fusion(ggml_backend_cuda_context & ctx, const ggml_c
     }
     const int nt = 256;
     conv_step_concat_f32<3><<<(C + nt - 1) / nt, nt, 0, ctx.stream()>>>(a);
+    CUDA_CHECK(cudaGetLastError());
     return last - i;
 }
 
@@ -633,6 +650,21 @@ void ggml_cuda_conv_step_graph_optimize(ggml_cgraph * cgraph) {
         ggml_tensor * conv = cgraph->nodes[ic];
         ggml_tensor * silu = cgraph->nodes[ic + 1];
         if (silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || silu->src[0] != conv) {
+            continue;
+        }
+        // ensure nothing between last+1 and ic-1 produces or mutates conv->src[1] or cat
+        const ggml_tensor * w_root   = conv_step_root(conv->src[1]);
+        const ggml_tensor * cat_root = conv_step_root(cat);
+        bool dep = false;
+        for (int k = last + 1; k < ic; k++) {
+            const ggml_tensor * n = cgraph->nodes[k];
+            if (n == conv->src[1] || conv_step_root(n) == w_root ||
+                    (!ggml_cuda_is_view_or_noop_public(n) && conv_step_root(n) == cat_root)) {
+                dep = true;
+                break;
+            }
+        }
+        if (dep) {
             continue;
         }
         for (int k = ic + 1; k > last + 2; k--) {

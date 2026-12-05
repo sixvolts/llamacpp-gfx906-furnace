@@ -8957,7 +8957,7 @@ static void ggml_compute_forward_qsa_mask_impl(const ggml_compute_params * param
 
         const T drop = type_conversion_table<T>::from_f32(-INFINITY);
         for (int64_t j = 0; j < n_kv; ++j) {
-            drow[j] = keep[cb[j]] ? mrow[j] : drop;
+            drow[j] = (type_conversion_table<T>::to_f32(mrow[j]) != -INFINITY && keep[cb[j]]) ? mrow[j] : drop;
         }
     }
 }

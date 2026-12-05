@@ -503,7 +503,7 @@ static void repack_iq3_s_host(const block_iq3_s * blocks, uint8_t * dst, const i
     const int64_t n_blocks = ne0 / 256;
     const int64_t nsp      = repack_q4k_nsp(ne0);
     const size_t  nib_len  = (size_t) ne1 * nsp * 16;
-    memset(dst, 0, nib_len + (size_t) ne1 * nsp * 2);
+    memset(dst, 0, repack_gcn_nbytes(GGML_TYPE_IQ3_S, ne0, ne1));
     std::vector<float> yf(256);
     for (int64_t row = 0; row < ne1; row++) {
         for (int64_t blk = 0; blk < n_blocks; blk++) {
@@ -513,11 +513,16 @@ static void repack_iq3_s_host(const block_iq3_s * blocks, uint8_t * dst, const i
             for (int ib = 0; ib < 8; ib++) {
                 const size_t idx = (size_t)(row * nsp + blk * 8 + ib);
                 const float db = d * (float) (1 + 2 * ((b->scales[ib / 2] >> 4 * (ib % 2)) & 0xf));
+                if (db == 0.0f) {
+                    continue;
+                }
                 uint8_t * nib = dst + idx * 16;
                 for (int k = 0; k < 16; k++) {
                     const int v0 = (int) lroundf(yf[32 * ib + k]      / db); // odd, -15..15
                     const int v1 = (int) lroundf(yf[32 * ib + k + 16] / db);
-                    nib[k] = (uint8_t) (((v0 + 15) >> 1) | (((v1 + 15) >> 1) << 4));
+                    const uint8_t n0 = (uint8_t) (((v0 + 15) >> 1) & 0x0F);
+                    const uint8_t n1 = (uint8_t) (((v1 + 15) >> 1) & 0x0F);
+                    nib[k] = (uint8_t) (n0 | (n1 << 4));
                 }
                 const ggml_fp16_t dl = ggml_fp32_to_fp16(db);
                 memcpy(dst + nib_len + idx * 2, &dl, 2);
@@ -1213,6 +1218,7 @@ static __global__ void mul_mat_vec_q5_1_repacked(
 template <int NTMAX>
 static __device__ __forceinline__ bool moe_dedup_route(
         const int32_t * __restrict__ ids, const int n_used, const int n_tok, int & e, int (&sl)[NTMAX]) {
+#if defined(GGML_USE_HIP) && defined(GCN)
     const int lane = threadIdx.x % 64;
     const int a    = blockIdx.y;
     const int tok  = a / n_used;
@@ -1228,6 +1234,11 @@ static __device__ __forceinline__ bool moe_dedup_route(
         sl[t] = (t >= tok && mt) ? __builtin_ctzll(mt) : -1;
     }
     return true;
+#else
+    GGML_UNUSED_VARS(ids, n_used, n_tok, e, sl);
+    NO_DEVICE_CODE;
+    return false;
+#endif
 }
 
 static bool moe_dedup_enabled() {
@@ -3107,7 +3118,11 @@ static __global__ void __launch_bounds__(256, HAS_IDS ? MMQ_RP_OCC_ID : 2) mmq_g
 // K chunk is prefetched into registers while the current one runs.
 // Nibbles are split to int8 once at LDS staging instead of per dp4a.
 template <int BK>
-static __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2, 2))) mmq_gemm_q4k_repacked_id_w1(
+static __global__ void __launch_bounds__(64)
+#if defined(GGML_USE_HIP) && defined(GCN)
+__attribute__((amdgpu_waves_per_eu(2, 2)))
+#endif
+mmq_gemm_q4k_repacked_id_w1(
         const uint8_t * __restrict__ wbase, const block_q8_1 * __restrict__ xq,
         float * __restrict__ y, const uint32_t ne0, const uint32_t ne1,
         const uint32_t x_stride,
@@ -5428,7 +5443,7 @@ static bool repack_route_cache_usable(ggml_backend_cuda_context & ctx, cudaStrea
 }
 
 // grow-only cache buffer; false if it would have to grow during capture
-static bool repack_rc_reserve(ggml_cuda_repack_route_cache & rc, void ** buf, size_t * cap, size_t need, bool capturing) {
+static bool repack_rc_reserve(int device, ggml_cuda_repack_route_cache & rc, void ** buf, size_t * cap, size_t need, bool capturing) {
     if (need <= *cap) {
         return true;
     }
@@ -5438,6 +5453,7 @@ static bool repack_rc_reserve(ggml_cuda_repack_route_cache & rc, void ** buf, si
     if (*buf != nullptr) {
         rc.retired.push_back(*buf);
     }
+    ggml_cuda_set_device(device);
     CUDA_CHECK(cudaMalloc(buf, need));
     *cap = need;
     return true;
@@ -5450,10 +5466,23 @@ void ggml_cuda_repack_xq_invalidate(ggml_backend_cuda_context & ctx, const ggml_
     }
     const char * lo = (const char *) node->data;
     const char * hi = lo + ggml_nbytes(node);
-    for (auto & e : ctx.repack_rc.xqc) {
+    auto & rc = ctx.repack_rc;
+    for (auto & e : rc.xqc) {
         if (e.gen == ctx.graph_gen && (force || (e.producer != node && (keep == nullptr || e.producer != keep))) &&
                 lo < e.hi && e.lo < hi) {
             e.gen = 0;
+        }
+    }
+    if (rc.gen == ctx.graph_gen && rc.ids_data != nullptr) {
+        const char * rlo = (const char *) rc.ids_data;
+        if (lo < rlo + rc.ids_nbytes && rlo < hi) {
+            rc.gen = 0;
+        }
+    }
+    if (rc.x_gen == ctx.graph_gen && rc.x_data != nullptr) {
+        const char * xlo = (const char *) rc.x_data;
+        if (lo < xlo + rc.x_nbytes && xlo < hi) {
+            rc.x_gen = 0;
         }
     }
 }
@@ -5510,7 +5539,7 @@ void * ggml_cuda_repack_xq_emit_target(ggml_backend_cuda_context & ctx, const gg
     const int64_t id_stride = id_x != nullptr ? GGML_PAD(id_x->ne[0], MATRIX_ROW_PADDING) / QK8_1 : 0;
     const size_t bytes = id_x != nullptr ? (size_t) id_x->ne[2] * id_x->ne[1] * id_stride * sizeof(block_q8_1)
                                          : ggml_nelements(t) / QK8_1 * sizeof(block_q8_1);
-    if (!repack_rc_reserve(rc, (void **) &e.buf, &e.cap, bytes, capturing)) {
+    if (!repack_rc_reserve(ctx.device, rc, (void **) &e.buf, &e.cap, bytes, capturing)) {
         return nullptr;
     }
     e.gen      = ctx.graph_gen;
@@ -5567,7 +5596,7 @@ static const block_q8_1 * repack_quantize_x(ggml_backend_cuda_context & ctx, con
     auto & e = rc.xqc[rc.xqc_next];
     rc.xqc_next = (rc.xqc_next + 1) % ggml_cuda_repack_route_cache::N_XQ;
     e.gen = 0;
-    if (!repack_rc_reserve(rc, (void **) &e.buf, &e.cap, bytes, capturing)) {
+    if (!repack_rc_reserve(ctx.device, rc, (void **) &e.buf, &e.cap, bytes, capturing)) {
         char * p = fallback.alloc(bytes);
         quantize(p);
         return (const block_q8_1 *) p;
@@ -5621,6 +5650,24 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
     GGML_ASSERT(ne10 == ne00);
     const int64_t n_expert_used = ids->ne[0];
     const int64_t n_tokens      = ids->ne[1];
+    const int64_t max_route_tokens = (int64_t) (ggml_cuda_info().devices[ctx.device].smpbo / sizeof(uint32_t));
+    if (n_tokens > max_route_tokens && max_route_tokens > 0) {
+        // mmid-bounds stores one 4-byte slot per token in shared memory; chunk huge batches along tokens
+        for (int64_t t0 = 0; t0 < n_tokens; t0 += max_route_tokens) {
+            const int64_t nt = std::min(max_route_tokens, n_tokens - t0);
+            ggml_tensor s1_chunk  = *src1;
+            ggml_tensor ids_chunk = *ids;
+            ggml_tensor dst_chunk = *dst;
+            s1_chunk.ne[2]  = nt;
+            s1_chunk.data   = (char *) src1->data + t0 * src1->nb[2];
+            ids_chunk.ne[1] = nt;
+            ids_chunk.data  = (char *) ids->data + t0 * ids->nb[1];
+            dst_chunk.ne[2] = nt;
+            dst_chunk.data  = (char *) dst->data + t0 * dst->nb[2];
+            ggml_cuda_mul_mat_id_repacked(ctx, src0, &s1_chunk, &ids_chunk, &dst_chunk);
+        }
+        return;
+    }
     const int64_t n_assign      = n_expert_used * n_tokens;
 
     cudaStream_t stream = ctx.stream();
@@ -5695,15 +5742,16 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
         } else {
             rc.gen = 0; // invalid until rewritten below
             const size_t need = (2 * n_assign + 2 * (ne02 + 1) + max_tiles) * sizeof(int32_t);
-            if (repack_rc_reserve(rc, &rc.route_buf, &rc.cap, need, capturing)) {
+            if (repack_rc_reserve(ctx.device, rc, &rc.route_buf, &rc.cap, need, capturing)) {
                 rc.ids_src1    = (int32_t *) rc.route_buf;
                 rc.ids_dst     = rc.ids_src1 + n_assign;
                 rc.bounds      = rc.ids_dst + n_assign;
                 rc.tile_off    = rc.bounds + ne02 + 1;
                 rc.tile_expert = rc.tile_off + ne02 + 1;
-                rc.gen      = ctx.graph_gen;
-                rc.ids      = ids;
-                rc.ids_data = ids->data;
+                rc.gen        = ctx.graph_gen;
+                rc.ids        = ids;
+                rc.ids_data   = ids->data;
+                rc.ids_nbytes = ggml_nbytes(ids);
                 rc.n_tokens = n_tokens;
                 rc.n_used   = n_expert_used;
                 rc.ne02     = ne02;
@@ -5731,11 +5779,12 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
             p_xq = rc.xq;
         } else {
             rc.x_gen = 0;
-            if (repack_rc_reserve(rc, (void **) &rc.xq, &rc.xq_cap, xq_bytes, capturing)) {
-                p_xq      = rc.xq;
-                rc.x_gen  = ctx.graph_gen;
-                rc.x      = src1;
-                rc.x_data = src1->data;
+            if (repack_rc_reserve(ctx.device, rc, (void **) &rc.xq, &rc.xq_cap, xq_bytes, capturing)) {
+                p_xq        = rc.xq;
+                rc.x_gen    = ctx.graph_gen;
+                rc.x        = src1;
+                rc.x_data   = src1->data;
+                rc.x_nbytes = ggml_nbytes(src1);
                 rc.x_ne0  = src1->ne[0];
                 rc.x_ne1  = src1->ne[1];
                 rc.x_ne2  = src1->ne[2];
@@ -6196,6 +6245,11 @@ static void ggml_backend_cuda_repack_buffer_set_tensor(
     ggml_backend_cuda_repack_buffer_type_context * ctx =
         (ggml_backend_cuda_repack_buffer_type_context *) buffer->buft->context;
     ggml_cuda_set_device(ctx->device);
+#if defined(GGML_USE_HIP)
+    if (ggml_cuda_bounce_h2d(ctx->device, tensor->data, staged.data(), staged.size())) {
+        return;
+    }
+#endif
     CUDA_CHECK(cudaMemcpyAsync(tensor->data, staged.data(), staged.size(),
         cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -6297,7 +6351,7 @@ ggml_backend_buffer_type_t ggml_backend_cuda_repack_buffer_type(int device) {
     if (!repack_env_enabled("GGML_CUDA_REPACK", true)) {
         return nullptr;
     }
-    if (device >= ggml_backend_cuda_get_device_count()) {
+    if (device < 0 || device >= ggml_backend_cuda_get_device_count()) {
         return nullptr;
     }
     if (!GGML_CUDA_CC_IS_GCN(ggml_cuda_info().devices[device].cc)) {

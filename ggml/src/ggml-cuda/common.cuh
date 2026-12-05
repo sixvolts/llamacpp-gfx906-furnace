@@ -1533,17 +1533,19 @@ struct ggml_cuda_stream_context;
 // Valid only while gen == ctx.graph_gen. Device buffers are grow-only and
 // outgrown ones are kept until destruction: captured graphs may still use them.
 struct ggml_cuda_repack_route_cache {
-    uint64_t            gen      = 0;
-    const ggml_tensor * ids      = nullptr;
-    const void        * ids_data = nullptr;
+    uint64_t            gen        = 0;
+    const ggml_tensor * ids        = nullptr;
+    const void        * ids_data   = nullptr;
+    size_t              ids_nbytes = 0;
     int64_t n_tokens = 0, n_used = 0, ne02 = 0, si1 = 0, ne11 = 0;
     int32_t * ids_src1 = nullptr, * ids_dst = nullptr, * bounds = nullptr, * tile_off = nullptr, * tile_expert = nullptr;
     void    * route_buf = nullptr;
     size_t    cap       = 0;
 
-    uint64_t            x_gen  = 0;
-    const ggml_tensor * x      = nullptr;
-    const void        * x_data = nullptr;
+    uint64_t            x_gen    = 0;
+    const ggml_tensor * x        = nullptr;
+    const void        * x_data   = nullptr;
+    size_t              x_nbytes = 0;
     int64_t x_ne0 = 0, x_ne1 = 0, x_ne2 = 0;
     char  * xq     = nullptr;
     size_t  xq_cap = 0;
@@ -1589,6 +1591,8 @@ struct ggml_cuda_q8_1_cache {
 
     struct entry {
         key_t                                       key;
+        const char                                * lo;
+        const char                                * hi;
         std::unique_ptr<ggml_cuda_pool_alloc<char>> alloc;
     };
     std::deque<entry> entries;
@@ -1602,17 +1606,36 @@ struct ggml_cuda_q8_1_cache {
         return nullptr;
     }
 
-    void insert(const key_t & key, std::unique_ptr<ggml_cuda_pool_alloc<char>> alloc) {
+    void insert(const key_t & key, const char * lo, const char * hi, std::unique_ptr<ggml_cuda_pool_alloc<char>> alloc) {
         if (entries.size() == capacity) {
             entries.pop_front(); // oldest entry: its buffer goes back to the pool now, as upstream would
         }
-        entries.push_back({ key, std::move(alloc) });
+        entries.push_back({ key, lo, hi, std::move(alloc) });
+    }
+
+    void invalidate(const ggml_tensor * node) {
+        if (entries.empty() || node == nullptr || node->data == nullptr) {
+            return;
+        }
+        const char * lo = (const char *) node->data;
+        const char * hi = lo + ggml_nbytes(node);
+        for (auto it = entries.begin(); it != entries.end(); ) {
+            if (lo < it->hi && it->lo < hi) {
+                it = entries.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
     void clear() {
         entries.clear();
     }
 };
+
+#if defined(GGML_USE_HIP)
+bool ggml_cuda_bounce_h2d(int device, void * dst, const void * src, size_t size);
+#endif
 
 struct ggml_backend_cuda_context {
     int device;
