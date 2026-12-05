@@ -748,30 +748,32 @@ struct llama_mmap::impl {
             }
         }
         // LLAMA_LAZY_PIN=1: keep the lazy rows resident. They are gathered at random, so a page not in RAM costs an
-        // SSD read per row (a new 10K-token prompt touched ~50K pages of the 27 GiB qwen4exp n-gram table)
+        // SSD read per row (a new 10K-token prompt touched ~50K pages of the qwen4exp n-gram table)
         static const bool pin = getenv("LLAMA_LAZY_PIN") != nullptr && atoi(getenv("LLAMA_LAZY_PIN")) != 0;
+        bool all_pinned = pin && !lazy_ranges.empty();
         for (const auto & range : lazy_ranges) {
+            if (pin) {
+                const size_t page_size = sysconf(_SC_PAGESIZE);
+                const size_t beg = range.first & ~(page_size - 1);
+                const size_t end = std::min((range.second + page_size - 1) & ~(page_size - 1), file->size());
+                if (beg < end) {
+                    const int64_t t0 = ggml_time_us();
+                    if (mlock((char *) addr + beg, end - beg) == 0) {
+                        LLAMA_LOG_INFO("%s: pinned %.2f GiB of lazy rows in %.1f s\n", __func__,
+                                (end - beg)/1073741824.0, (ggml_time_us() - t0)/1e6);
+                    } else {
+                        all_pinned = false;
+                        // usually RLIMIT_MEMLOCK: raise it (systemd LimitMEMLOCK=infinity, ulimit -l)
+                        LLAMA_LOG_WARN("%s: mlock of %.2f GiB of lazy rows failed: %s; prefetching them instead\n", __func__,
+                                (end - beg)/1073741824.0, strerror(errno));
+                        advise(range.first, range.second, POSIX_MADV_WILLNEED, "POSIX_MADV_WILLNEED");
+                    }
+                }
+            }
+            // apply MADV_RANDOM after mlock so the populate pass still gets sequential readahead
             advise(range.first, range.second, POSIX_MADV_RANDOM, "POSIX_MADV_RANDOM");
-            if (!pin) {
-                continue;
-            }
-            const size_t page_size = sysconf(_SC_PAGESIZE);
-            const size_t beg = range.first & ~(page_size - 1);
-            const size_t end = std::min((range.second + page_size - 1) & ~(page_size - 1), file->size());
-            if (beg >= end) {
-                continue;
-            }
-            const int64_t t0 = ggml_time_us();
-            if (mlock((char *) addr + beg, end - beg) == 0) {
-                LLAMA_LOG_INFO("%s: pinned %.2f GiB of lazy rows in %.1f s\n", __func__,
-                        (end - beg)/1073741824.0, (ggml_time_us() - t0)/1e6);
-            } else {
-                // usually RLIMIT_MEMLOCK: raise it (systemd LimitMEMLOCK=infinity, ulimit -l)
-                LLAMA_LOG_WARN("%s: mlock of %.2f GiB of lazy rows failed: %s; prefetching them instead\n", __func__,
-                        (end - beg)/1073741824.0, strerror(errno));
-                advise(range.first, range.second, POSIX_MADV_WILLNEED, "POSIX_MADV_WILLNEED");
-            }
         }
+        pinned_lazy = all_pinned;
         if (numa) {
             if (posix_madvise(addr, file->size(), POSIX_MADV_RANDOM)) {
                 LLAMA_LOG_WARN("warning: posix_madvise(.., POSIX_MADV_RANDOM) failed: %s\n",
@@ -831,30 +833,34 @@ struct llama_mmap::impl {
     }
 
     void prefetch_async(const llama_mmap::ranges & rs) {
-        if (own_fd < 0 || rs.empty() || prefetch_thread.joinable()) {
+        if (own_fd < 0 || rs.empty() || pinned_lazy || prefetch_thread.joinable()) {
             return;
         }
         prefetch_stop.store(false, std::memory_order_relaxed);
         // plain reads: POSIX_FADV_WILLNEED is best effort and gives up quietly under memory pressure
-        prefetch_thread = std::thread([this, rs]() {
-            const size_t chunk = 8u << 20;
-            std::vector<char> buf(chunk);
-            for (const auto & r : rs) {
-                for (size_t off = r.first; off < r.second && !prefetch_stop.load(std::memory_order_relaxed); ) {
-                    const ssize_t n = pread(own_fd, buf.data(), std::min(chunk, r.second - off), off);
-                    if (n < 0) {
-                        if (errno == EINTR) {
-                            continue;
+        try {
+            prefetch_thread = std::thread([this, rs]() {
+                const size_t chunk = 8u << 20;
+                std::vector<char> buf(chunk);
+                for (const auto & r : rs) {
+                    for (size_t off = r.first; off < r.second && !prefetch_stop.load(std::memory_order_relaxed); ) {
+                        const ssize_t n = pread(own_fd, buf.data(), std::min(chunk, r.second - off), off);
+                        if (n < 0) {
+                            if (errno == EINTR) {
+                                continue;
+                            }
+                            break;
                         }
-                        break;
+                        if (n == 0) {
+                            break;
+                        }
+                        off += (size_t) n;
                     }
-                    if (n == 0) {
-                        break;
-                    }
-                    off += (size_t) n;
                 }
-            }
-        });
+            });
+        } catch (const std::exception & e) {
+            LLAMA_LOG_WARN("warning: failed to start lazy prefetch thread: %s\n", e.what());
+        }
     }
 
     ~impl() {
@@ -875,6 +881,7 @@ struct llama_mmap::impl {
     int own_fd = -1;
     std::thread prefetch_thread;
     std::atomic<bool> prefetch_stop { false };
+    bool pinned_lazy = false;
 #elif defined(_WIN32)
     HANDLE hMapping = nullptr;
 
@@ -974,6 +981,9 @@ struct llama_mmap::impl {
 
     void * addr;
     size_t size;
+#ifndef _POSIX_MAPPED_FILES
+    bool pinned_lazy = false;
+#endif
 };
 
 llama_mmap::llama_mmap(struct llama_file * file, size_t prefetch, bool numa,
@@ -985,6 +995,7 @@ void * llama_mmap::addr() const { return pimpl->addr; }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
 void llama_mmap::prefetch_async(const ranges & rs) { pimpl->prefetch_async(rs); }
+bool llama_mmap::is_lazy_pinned() const { return pimpl->pinned_lazy; }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;

@@ -60,6 +60,7 @@ struct llama_mmap {
 
     // read the given ranges into the page cache on a background thread
     void prefetch_async(const ranges & rs);
+    bool is_lazy_pinned() const;
 
     static const bool SUPPORTED;
 

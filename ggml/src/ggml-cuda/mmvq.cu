@@ -1815,6 +1815,8 @@ static char * mmvq_src1_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor 
     cudaStream_t stream = ctx.stream();
 
     static const bool q8_1_cache_off = getenv("GGML_CUDA_NO_Q8_1_CACHE") != nullptr;
+    // the VMM pool requires reverse-order frees, which oldest-first cache eviction violates
+    const bool use_cache = !q8_1_cache_off && !ggml_cuda_info().devices[ctx.device].vmm;
     // the stream is part of the key: with concurrent streams a hit from another stream would
     // read the buffer without waiting for the quantize that fills it
     const ggml_cuda_q8_1_cache::key_t q8_1_key = {
@@ -1822,14 +1824,14 @@ static char * mmvq_src1_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor 
         ne10, ne11, ne12, ne13, q_s11, q_s12, q_s13, ne10_padded, (int64_t) ctx.curr_stream_no };
 
     char * src1_q8_1_ptr = nullptr;
-    if (!q8_1_cache_off) {
+    if (use_cache) {
         src1_q8_1_ptr = ctx.q8_1_cache.find(q8_1_key);
     }
     if (src1_q8_1_ptr == nullptr) {
         q8_1_owned    = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), q8_1_nbytes);
         src1_q8_1_ptr = q8_1_owned->get();
         quantize_row_q8_1_cuda(src1_d, src1_q8_1_ptr, ne10, q_s11, q_s12, q_s13, ne10_padded, ne11, ne12, ne13, stream);
-        if (!q8_1_cache_off) {
+        if (use_cache) {
             const char * lo = (const char *) src1->data;
             ctx.q8_1_cache.insert(q8_1_key, lo, lo + ggml_nbytes(src1), std::move(q8_1_owned));
         }

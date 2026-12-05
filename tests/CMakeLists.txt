@@ -366,8 +366,10 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
 endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
-llama_build(test-repack-bench.cpp)
-llama_build_and_test(test-repack-host.cpp)
+if ((GGML_HIP OR GGML_CUDA) AND NOT GGML_BACKEND_DL)
+    llama_build(test-repack-bench.cpp)
+    llama_build_and_test(test-repack-host.cpp)
+endif()
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)

@@ -150,6 +150,7 @@ static void launch_mm_ids_bounds(
     GGML_ASSERT(nbytes_shared <= smpbo);
     mm_ids_bounds_kernel<n_expert_used_template><<<num_blocks, block_size, nbytes_shared, stream>>>
         (ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void ggml_cuda_launch_mm_ids_helper_bounds(

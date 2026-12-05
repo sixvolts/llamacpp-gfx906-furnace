@@ -16,22 +16,13 @@ Recently updated for Qwen-3.8-flash-next (9/28)
 
 Branches:
 
-- `gfx906-perf` (default, the only branch): everything below. The retune rebased onto
-  upstream e6ab7c1a4 (2026-09-22), the multi-GPU and qwen4exp work, and
-  the qwen4exp NextN/MTP draft head (port of upstream PR #28243) with two
-  fixes: the scheduler is re-reserved when the nextn output is switched
-  on (without it every prompt ubatch reallocated and drained all
-  devices), and the draft's prompt catch-up is deferred by one batch so
-  the target pipeline is not drained. A merge commit joins the earlier
-  b9587-based history; each commit message carries its measured A/B
-  numbers and validation. Updated 2026-09-30 with the pipeline,
-  correctness and adaptive-MTP round, and 2026-10-04 with the kernel round
-  (rank top-k, MoE down+reduce, Q8_0 multi-column and K-mapped matvecs,
-  GDN/norm/conv-step fusions, split-K, Q4_0 / IQ4 / IQ3_S repack, Q3_K->Q6_K
-  relabel, MMQ LDS layout, thread-packed expert matvecs) that the furnace
-  production server runs. The former development branches
-  (`gfx906-perf-upstream`, `qwen4exp-mtp`, `gfx906-multislot-multicard`) were
-  merged here or superseded and removed.
+- `gfx906-perf` (default, the only branch): carries upstream `af5c58347`
+  plus DSpark (#32218) and Qwen4 (#33626) on top of the gfx906 kernel work
+  below (repacked K-quant/Q4_0/IQ4/IQ3_S matvecs and GEMMs, DPP reductions,
+  rocBLAS-free GEMMs, rank top-k, MoE down+reduce, split-K, GDN/norm/conv
+  fusions, Inkling-2-Mini NVFP4/fused kernels, and the lazy-prefetch loader).
+  The former development branches (`gfx906-perf-upstream`, `qwen4exp-mtp`,
+  `gfx906-multislot-multicard`) were merged or superseded and removed.
 
 ## Single GPU
 
@@ -135,41 +126,27 @@ work this branch adds:
   sequences: multi-column repacked Q8_0 matvecs, MoE through the
   per-slot decode kernels, and the single-token fusions (quantize on
   the way out, grouped matvecs, hc mix tail) extended to a few columns.
-- Server: context checkpoints copied on the device streams into pinned
-  memory (`--ctx-checkpoints-async`), so a checkpoint no longer drains
-  the devices and splits the prompt pipeline; `--ctx-checkpoints-tail-only`
-  drops the checkpoint one ubatch before the prompt end.
 - Prompt pipeline: on this HIP runtime a host-synchronous copy into a
   device waits for any cross-device wait already queued on it (the staged
   hop from the previous layer-split device), so the scheduler's graph-input
-  copies ran the devices one after another. Graph inputs of prompt-sized
-  ubatches now go asynchronously from pinned per-copy-slot staging
-  (llama-bench pp8192 877 -> 1978 t/s). A scheduler reallocation during
-  multi-sequence decode no longer leaves the allocator planned for that
-  small graph (every later prompt ubatch reallocated and drained all
-  devices): the worst-case plan is restored before prompt ubatches.
+  copies ran the devices one after another. Under pipeline-parallel multi-GPU
+  splits, graph inputs now go asynchronously from pinned per-copy-slot
+  staging (llama-bench pp8192 877 -> 1978 t/s). A scheduler reallocation
+  during multi-sequence decode no longer leaves the allocator planned for
+  that small graph: the worst-case plan is restored before prompt ubatches.
 - QSA prompt attention reads only each row's selected keys once the
   context is 3x the selection (flat cost in depth: pp4096 at 48K depth
   622 -> 1150 t/s together with the larger staging).
 - Correctness: the gated-delta-net state read elided through the cache
-  raced with the fused cache write-back when several new sequences shared
-  a prompt ubatch; multi-sequence batches are reproducible again. Async
-  checkpoint reads no longer outlive the context at shutdown.
-- Adaptive MTP: `--spec-draft-max-slots N` (or `LLAMA_SPEC_MAX_GEN=N`)
-  drafts only while at most N slots are generating. A verify batch costs
-  every slot its draft tokens' matvec and expert work, so with several
-  users the aggregate is higher without drafts.
+  is restricted to single-sequence ubatches so multi-sequence batches
+  cannot race with fused cache write-back.
 
-Production configuration used for the numbers below: 6 slots over a
-unified 256K cache (65536 per slot), `-b 16384 -ub 1024 -fa on`,
-`--tensor-split 0.20,0.267,0.267,0.266`, 4 async checkpoints, MTP draft
-head on the first GPU with `--spec-draft-n-max 2 --spec-draft-max-slots 2`,
-`GGML_CUDA_REPACK_Q8_0=1 GGML_CUDA_REPACK_Q5_1=1`. Server prefill is one
-novel-text request (the second of two for 8K); decode is 256 tokens at
-temperature 0. For prefill and the mixed load, the previous column is
-the same server config on the previous default branch (c575827e9); for
-the decode rows it is drafting on every step (the previous behaviour)
-against `--spec-draft-max-slots 2`.
+Historical 4x MI50 measurement table below (taken on the pre-November-merge
+`gfx906-perf` production build with 6 slots over a unified 256K cache,
+`-b 16384 -ub 1024 -fa on`, `--tensor-split 0.20,0.267,0.267,0.266`,
+`--spec-draft-n-max 2`, `GGML_CUDA_REPACK_Q8_0=1 GGML_CUDA_REPACK_Q5_1=1`;
+server-side async checkpoints and slot-count draft gating from that build
+were replaced when upstream's server and MTP code were merged in November):
 
 | Measurement | Previous | This branch |
 |---|---:|---:|
@@ -199,20 +176,13 @@ Environment switches for A/B (all default on): `GGML_CUDA_NO_Q8_NC`,
 `GGML_CUDA_NO_FA_GATHER`, `GGML_CUDA_NO_QSA_POOL`,
 `GGML_CUDA_NO_QSA_SCORE`, `GGML_CUDA_NO_Q8_MULTI`,
 `GGML_CUDA_NO_HC_UP_PRE`, `GGML_CUDA_NO_Q8_EMIT`,
-`GGML_CUDA_NO_REPACK_FLATTEN`, `LLAMA_QSA_NO_MS_CACHE`,
-`GGML_CUDA_NO_FA_SPARSE_PREFILL`, `GGML_SCHED_SYNC_INPUTS`,
-`LLAMA_NO_REALLOC_RESTORE`, `LLAMA_RS_COPY_ALL_EXTRA`. Tuning:
+`GGML_CUDA_NO_REPACK_FLATTEN`, `GGML_CUDA_NO_FA_SPARSE_PREFILL`,
+`GGML_SCHED_SYNC_INPUTS`, `LLAMA_NO_REALLOC_RESTORE`. Tuning:
 `GGML_SCHED_INPUT_STAGE_MB` (pinned staging per device and copy slot,
-256), `LLAMA_ASYNC_INPUT_MIN_TOKENS` (64), `GGML_CUDA_FA_SPARSE_PREFILL_MIN`
-(3), `GGML_CUDA_GDN_CPW` (2 or 4), `LLAMA_KV_SEQ_HEADROOM` (4096: cells
-kept free after a sequence in a unified qwen4exp cache, and the spacing of
-sequences that start together, at least 256; 256 helps short requests
-started together, but long ones then interleave and decode slower).
-Diagnostics:
-`LLAMA_QSA_LAYOUT_CHECK=1` (rebuild and compare the cached block layout
-every call), `GGML_SCHED_TIME=1` (per-split waits, synchronous input
-copies and graph reallocation reasons), `LLAMA_DECODE_TIME=1`
-(per-ubatch phase times), `LLAMA_SPEC_TIME=1` and `LLAMA_SPEC_NO_DEFER=1`.
+default 256 MiB), `GGML_CUDA_FA_SPARSE_PREFILL_MIN` (3),
+`GGML_CUDA_GDN_CPW` (2 or 4), `LLAMA_LAZY_PREFETCH=0` (disable
+background n-gram table prefetch). Diagnostics: `GGML_SCHED_TIME=1`
+(per-split waits, synchronous input copies and graph reallocation reasons).
 
 Build (ROCm, gfx906; add `-DGGML_CUDA_NO_PEER_COPY=ON` for more than
 one gfx906 card):

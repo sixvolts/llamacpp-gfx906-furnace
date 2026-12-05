@@ -4796,8 +4796,9 @@ struct test_ctl_prep : public test_case {
         ggml_tensor * gate = ggml_concat(ctx, ncur, ggml_rms_norm(ctx, msg, 1e-6f), 0);
         gate = ggml_mul_mat(ctx, w, gate);
 
-        // the CONTs are read again, as by the controller mix
-        ggml_tensor * out = ggml_add(ctx, ggml_add(ctx, cur, msg), ggml_sum(ctx, gate));
+        // the CONTs are read again, as by the controller mix; weight gate so row/token permutations fail
+        ggml_tensor * g_w = ggml_reshape_2d(ctx, ggml_arange(ctx, 1.0f, 1.0f + (float) (64 * n_tokens), 1.0f), 64, n_tokens);
+        ggml_tensor * out = ggml_add(ctx, ggml_add(ctx, cur, msg), ggml_scale(ctx, ggml_sum(ctx, ggml_mul(ctx, gate, g_w)), 1.0f / (float) (64 * n_tokens)));
         if (other) {
             out = ggml_add(ctx, out, ggml_sum(ctx, other));
         }

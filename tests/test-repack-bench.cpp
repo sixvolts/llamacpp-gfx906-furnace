@@ -586,6 +586,7 @@ int main(int argc, char ** argv) {
     }
 
     bool all_ok = true;
+    int  n_run  = 0;
     for (const auto & s : shapes) {
         if (!p.filter.empty() && s.name.find(p.filter) == std::string::npos &&
                 std::string(ggml_type_name(s.type)).find(p.filter) == std::string::npos) {
@@ -597,6 +598,7 @@ int main(int argc, char ** argv) {
             continue;
         }
         all_ok &= run_shape(p, backend, repack_buft, s, fdump);
+        n_run++;
     }
 
     // opt-in only (--filter moe_layer), so the default dump layout is unchanged
@@ -607,6 +609,7 @@ int main(int argc, char ** argv) {
         } else {
             for (const auto & r : moe_routings(true)) {
                 all_ok &= run_moe_layer(p, backend, repack_buft, r);
+                n_run++;
             }
         }
     }
@@ -616,6 +619,10 @@ int main(int argc, char ** argv) {
     }
     ggml_backend_free(backend);
     if (p.check) {
+        if (n_run == 0) {
+            printf("check: FAILED (no shapes ran)\n");
+            return 1;
+        }
         printf(all_ok ? "check: OK\n" : "check: FAILED\n");
     }
     return all_ok ? 0 : 1;

@@ -1661,9 +1661,15 @@ void llama_model_loader::prefetch_lazy() {
     prefetched_lazy = true;
     size_t total = 0;
     for (uint32_t idx = 0; idx < mappings.size(); idx++) {
+        if (mappings.at(idx)->is_lazy_pinned()) {
+            continue;
+        }
         for (const auto & r : lazy.for_file(idx)) {
             total += r.second - r.first;
         }
+    }
+    if (total == 0) {
+        return;
     }
     size_t avail = 0;
 #ifdef __linux__
@@ -1678,7 +1684,8 @@ void llama_model_loader::prefetch_lazy() {
         }
         fclose(f);
     }
-    // honor cgroup v2 MemoryMax along the ancestor chain (page cache counts toward it)
+    // honor cgroup v2 memory.max / memory.high along the ancestor chain (including "/" inside a cgroup namespace).
+    // subtract reclaimable file cache (inactive_file + active_file) so memory.current matches MemAvailable semantics.
     std::string cg_path;
     if (FILE * f = fopen("/proc/self/cgroup", "r")) {
         char line[512];
@@ -1702,18 +1709,45 @@ void llama_model_loader::prefetch_lazy() {
         fclose(f);
         return ok;
     };
-    while (!cg_path.empty() && cg_path != "/") {
-        const std::string dir = "/sys/fs/cgroup" + cg_path;
-        unsigned long long max_b = 0, cur_b = 0;
-        if (read_u64(dir + "/memory.max", max_b) && read_u64(dir + "/memory.current", cur_b)) {
-            const size_t rem = max_b > cur_b ? (size_t) (max_b - cur_b) : 0;
+    auto read_reclaimable_file = [](const std::string & path) {
+        FILE * f = fopen(path.c_str(), "r");
+        if (!f) {
+            return 0ull;
+        }
+        unsigned long long file_b = 0;
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            unsigned long long v = 0;
+            if (sscanf(line, "inactive_file %llu", &v) == 1 || sscanf(line, "active_file %llu", &v) == 1) {
+                file_b += v;
+            }
+        }
+        fclose(f);
+        return file_b;
+    };
+    while (!cg_path.empty()) {
+        const std::string dir = cg_path == "/" ? std::string("/sys/fs/cgroup") : "/sys/fs/cgroup" + cg_path;
+        unsigned long long max_b = 0, high_b = 0, cur_b = 0;
+        const bool has_max  = read_u64(dir + "/memory.max",  max_b);
+        const bool has_high = read_u64(dir + "/memory.high", high_b);
+        if ((has_max || has_high) && read_u64(dir + "/memory.current", cur_b)) {
+            unsigned long long limit = has_max ? max_b : high_b;
+            if (has_max && has_high) {
+                limit = std::min(limit, high_b);
+            }
+            const unsigned long long file_b = read_reclaimable_file(dir + "/memory.stat");
+            const unsigned long long used   = cur_b > file_b ? cur_b - file_b : 0;
+            const size_t rem = limit > used ? (size_t) (limit - used) : 0;
             avail = std::min(avail, rem);
         }
-        const size_t slash = cg_path.rfind('/');
-        if (slash == std::string::npos || slash == 0) {
+        if (cg_path == "/") {
             break;
         }
-        cg_path.resize(slash);
+        const size_t slash = cg_path.rfind('/');
+        if (slash == std::string::npos) {
+            break;
+        }
+        cg_path = slash == 0 ? std::string("/") : cg_path.substr(0, slash);
     }
 #endif
     if (total > avail / 10 * 9) {

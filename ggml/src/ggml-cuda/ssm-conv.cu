@@ -218,6 +218,7 @@ static void ssm_conv_f32_cuda(const float * src0, const float * src1, const floa
         case 15: launch_kernel(std::integral_constant<int, 15>{}); break;
         default: GGML_ABORT("Only support kernel sizes 2, 3, 4, 5, 7, 9, 15 right now.");
     }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node, ggml_tensor * silu_dst) {

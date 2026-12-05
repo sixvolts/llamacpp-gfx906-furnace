@@ -342,7 +342,26 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
 
         auto * buft = ggml_backend_buffer_get_type(model_tensor->buffer);
 
-        // do not load loras to extra buffer types (i.e. bufts for repacking) -> use the CPU in that case
+        // do not load loras to extra buffer types (i.e. CPU or GPU repacking bufts) -> fall back to the device's default buft
+        auto * buft_dev = ggml_backend_buft_get_device(buft);
+        if (buft_dev) {
+            auto * buft_reg = ggml_backend_dev_backend_reg(buft_dev);
+            auto get_extra_fn = (ggml_backend_dev_get_extra_bufts_t)
+                ggml_backend_reg_get_proc_address(buft_reg, "ggml_backend_dev_get_extra_bufts");
+            if (get_extra_fn) {
+                ggml_backend_buffer_type_t * extra_bufts = get_extra_fn(buft_dev);
+                while (extra_bufts && *extra_bufts) {
+                    if (*extra_bufts == buft) {
+                        auto * fallback = ggml_backend_dev_buffer_type(buft_dev);
+                        LLAMA_LOG_WARN("%s: lora for '%s' cannot use buft '%s', fallback to '%s'\n",
+                            __func__, model_tensor->name, ggml_backend_buft_name(buft), ggml_backend_buft_name(fallback));
+                        buft = fallback;
+                        break;
+                    }
+                    ++extra_bufts;
+                }
+            }
+        }
         for (auto & ex : buft_extra) {
             if (ex == buft) {
                 LLAMA_LOG_WARN("%s: lora for '%s' cannot use buft '%s', fallback to CPU\n", __func__, model_tensor->name, ggml_backend_buft_name(buft));

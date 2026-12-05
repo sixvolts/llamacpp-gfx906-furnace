@@ -121,13 +121,14 @@ prepared.
 
 The n-gram table is read row by row, a few rows per token, so prefill is fast only while the table
 is in RAM (the page cache): a row that is not costs one disk read. The fork's loader takes care of
-that: it reads the other weights from the file instead of memory-mapping them and drops them from
-the page cache once they are on the card, then reads the table into the page cache in the
-background. That takes 10-30 s after the server is up, depending on the disk; requests in that
-window prefill more slowly. `LLAMA_LAZY_PREFETCH=0` turns this off. Stock upstream maps the 24.7 GB
-model file; unless the machine's RAM holds both files (36 GB) besides everything else, that pushes
-the table out of the page cache, and prefill then reads rows from disk until a prompt's rows have
-been read once.
+that (when at most 2 GiB of non-lazy weights stay on the CPU and the table fits within 90% of
+available RAM / cgroup limit): it reads the other weights from the file instead of memory-mapping
+them and drops them from the page cache once they are on the card, then reads the table into the
+page cache in the background. That takes 10-30 s after the server is up, depending on the disk;
+requests in that window prefill more slowly. `LLAMA_LAZY_PREFETCH=0` turns this off. Stock upstream
+maps the 24.7 GB model file; unless the machine's RAM holds both files (36 GB) besides everything
+else, that pushes the table out of the page cache, and prefill then reads rows from disk until a
+prompt's rows have been read once.
 
 - **Context.** VRAM with the MTP head loaded (`rocm-smi`):
 
@@ -197,13 +198,16 @@ gets them. With thinking off: temperature 0.7, top-p 0.80, top-k 20, presence pe
 
 **Thinking.** The model thinks by default (`reasoning_effort` high). Set the effort per request in
 `chat_template_kwargs`: `{"reasoning_effort": "low"}`, `"high"` or `"xhigh"`. To turn thinking
-off, use `{"enable_thinking": false}`: `reasoning_effort: "off"` makes the chat template raise an
-error, because llama-server also sends `enable_thinking: true` and the template rejects the
-conflict. A server default: `--chat-template-kwargs '{"reasoning_effort": "low"}'`.
+off, pass top-level `"reasoning_effort": "off"` in the request body, or pass
+`{"enable_thinking": false}` in `chat_template_kwargs` (when no default `reasoning_effort` is set
+in `--chat-template-kwargs`, since setting both `reasoning_effort` and `enable_thinking: false`
+makes the chat template raise `Conflicting thinking settings`). A server default:
+`--chat-template-kwargs '{"reasoning_effort": "low"}'`.
 
-**MTP and exactness.** MTP changes speed, not which tokens the model would pick: drafts are
-checked by the model and, at temperature above 0, accepted with the p/q rule, so the output
-distribution is the model's own. But the model checks several tokens in one batch, and batched
+**MTP and exactness.** MTP changes speed, not which tokens the model would pick: by default drafts
+are argmax and verified by sample-and-match against the target's sampled token (pass
+`--spec-draft-sampling probabilistic` for p/q probabilistic acceptance), so the output distribution
+is the model's own. But the model checks several tokens in one batch, and batched
 arithmetic rounds a little differently from one token at a time, so a greedy reply can differ
 between draft lengths or from a run without MTP where two tokens are nearly tied. This model is
 more sensitive to that than most (see the KL note in [section 1](#1-the-model)). With

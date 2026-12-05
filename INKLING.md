@@ -176,8 +176,9 @@ document in the prompt, the others write new text):
 
 DSpark helps most where the reply repeats text the model has already seen (quoting, editing
 code it was given), and least on free-form prose, where at temperature 1.0 it is a little slower
-than no drafter. At temperature 1.0 the drafts are sampled and accepted with the p/q rule, so
-the gain is smaller but the output distribution is exactly the model's own.
+than no drafter. By default drafts are argmax and verified by sample-and-match against the target's
+sampled token (pass `--spec-draft-sampling probabilistic` to sample drafts and accept with the p/q
+rule); either way, the output distribution is exactly the model's own.
 
 Compared with a V620 on the sibling fork, the MI50 decodes at about the same speed (58 against
 61 t/s) and prefills at 60% of its rate (1020 against 1708 t/s). Each extra drafted token costs it
