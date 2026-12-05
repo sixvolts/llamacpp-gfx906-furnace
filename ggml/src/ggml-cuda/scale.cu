@@ -110,4 +110,5 @@ void ggml_cuda_op_scale_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scal
     }
     scale_silu_f32<<<MIN(MAX_GRIDDIM_X, num_blocks), CUDA_SCALE_BLOCK_SIZE, 0, ctx.stream()>>>(
         (const float *) src0->data, (float *) silu_node->data, scale, bias, nelements, (block_q8_1 *) yq);
+    CUDA_CHECK(cudaGetLastError());
 }

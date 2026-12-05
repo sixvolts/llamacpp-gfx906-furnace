@@ -1,3 +1,4 @@
+#include <atomic>
 #include <mutex>
 #include "repack-gcn.cuh"
 #include "convert.cuh"
@@ -1129,7 +1130,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_nib_repacked_glu(
 
 // Q5_1 repacked matvec: Q5_K's shape with a per-sub-block (d, m); the min term adds (x = d*q + m).
 template <bool HAS_IDS>
-static __global__ void mul_mat_vec_q5_1_repacked(
+static __global__ void __launch_bounds__(256) mul_mat_vec_q5_1_repacked(
         const uint8_t * __restrict__ wbase, const block_q8_1 * __restrict__ xq,
         float * __restrict__ y, const uint32_t ne0, const uint32_t ne1,
         const int32_t * __restrict__ ids_src1, const int32_t * __restrict__ ids_dst,
@@ -1642,6 +1643,7 @@ static bool launch_mul_mat_vec_kq_repacked_pack(const uint8_t * w, const block_q
         case 8:  launch(std::integral_constant<int, 8>{}); break;
         default: launch(std::integral_constant<int, 4>{}); break;
     }
+    CUDA_CHECK(cudaGetLastError());
     return true;
 }
 
@@ -1834,7 +1836,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q6k_repacked(
 // (no 4-bit nibble plane); reconstruct q3 = lo2 | (hbit << 2) per group.
 // Symmetric with bias 4.
 template <bool HAS_IDS>
-static __global__ void mul_mat_vec_q3k_repacked(
+static __global__ void __launch_bounds__(256) mul_mat_vec_q3k_repacked(
         const uint8_t * __restrict__ wbase, const block_q8_1 * __restrict__ xq,
         float * __restrict__ y, const uint32_t ne0, const uint32_t ne1,
         const int32_t * __restrict__ ids_src1, const int32_t * __restrict__ ids_dst,
@@ -2276,7 +2278,7 @@ static void launch_mul_mat_vec_q8_0_repacked_seg(
 }
 
 template <int ROWS, int NWAVES, bool HAS_IDS, bool HOIST = true>
-static __global__ void mul_mat_vec_q8_0_repacked(
+static __global__ void __launch_bounds__(64 * NWAVES) mul_mat_vec_q8_0_repacked(
         const uint8_t * __restrict__ wbase, const block_q8_1 * __restrict__ xq,
         float * __restrict__ y, const uint32_t ne0, const uint32_t ne1,
         const int32_t * __restrict__ ids_src1, const int32_t * __restrict__ ids_dst,
@@ -2519,7 +2521,7 @@ static __global__ void __launch_bounds__(256, MIN_BLOCKS) mul_mat_vec_q4k_repack
 // Dense Q8_0 gate+up matvec with GLU epilogue (the shared-expert FFN):
 // mul_mat_vec_q8_0_repacked<ROWS, 4> walking both weight slabs per unit.
 template <int ROWS>
-static __global__ void mul_mat_vec_q8_0_repacked_glu(
+static __global__ void __launch_bounds__(256) mul_mat_vec_q8_0_repacked_glu(
         const uint8_t * __restrict__ wup, const uint8_t * __restrict__ wgate,
         const block_q8_1 * __restrict__ xq, float * __restrict__ y,
         const uint32_t ne0, const uint32_t ne1, const int glu_op) {
@@ -4806,17 +4808,20 @@ static void launch_q8_lds_rows(const q8_multi_args & args, const uint32_t rows, 
     // with two). GGML_CUDA_Q8_LDS_ROWS_ROUNDS=n forces n
     static const int rounds_env = getenv("GGML_CUDA_Q8_LDS_ROWS_ROUNDS") ? atoi(getenv("GGML_CUDA_Q8_LDS_ROWS_ROUNDS")) : 0;
     const int rounds = rounds_env > 0 ? rounds_env : (rows >= 65536 ? 2 : 1);
-    static int per_cu[GGML_CUDA_MAX_DEVICES][64] = {};
+    static std::atomic<int> per_cu[GGML_CUDA_MAX_DEVICES][64] = {};
     int device;
     CUDA_CHECK(cudaGetDevice(&device));
-    const int lds_kb = (int) std::min<size_t>(63, lds / 1024);
-    if (per_cu[device][lds_kb] == 0) {
+    const int lds_kb = (int) std::min<size_t>(63, (lds + 1023) / 1024);
+    int pc = per_cu[device][lds_kb].load(std::memory_order_relaxed);
+    if (pc == 0) {
         int n = 0;
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, kernel, 64 * WAVES, (lds_kb + 1) * 1024));
-        per_cu[device][lds_kb] = std::max(n, 1);
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, kernel, 64 * WAVES, (size_t) lds_kb * 1024));
+        pc = std::max(n, 1);
+        per_cu[device][lds_kb].store(pc, std::memory_order_relaxed);
     }
-    const uint32_t grid = std::min<uint32_t>((rows + WAVES - 1) / WAVES, (uint32_t) (nsm * per_cu[device][lds_kb] * rounds));
+    const uint32_t grid = std::min<uint32_t>((rows + WAVES - 1) / WAVES, (uint32_t) (nsm * pc * rounds));
     kernel<<<grid, 64 * WAVES, lds, stream>>>(args, xq, ne0, x_stride, rows);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 static bool q8_lds_rows_dispatch(const q8_multi_args & args, const uint32_t rows, const block_q8_1 * xq,
@@ -4850,6 +4855,7 @@ static bool q8_lds_rows_dispatch(const q8_multi_args & args, const uint32_t rows
         case 3:  launch(std::integral_constant<int, 3>{}); break;
         default: launch(std::integral_constant<int, 4>{}); break;
     }
+    CUDA_CHECK(cudaGetLastError());
     return true;
 }
 
@@ -5405,6 +5411,7 @@ static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
                 break;
             default: GGML_ABORT("unsupported repack type");
         }
+        CUDA_CHECK(cudaGetLastError());
     };
     static const bool no_narrow = getenv("GGML_CUDA_NO_MMQ_NARROW") != nullptr;
     if (no_narrow || ne11 > 48) {
@@ -5618,7 +5625,7 @@ static const block_q8_1 * repack_quantize_x(ggml_backend_cuda_context & ctx, con
 // quantized once in natural column order and gathered per assignment
 // via ids_src1 inside the kernels; outputs scatter via ids_dst.
 // small-batch MoE: give every (token, expert) slot its own copy of the token's q8_1 activation column
-static __global__ void repack_expand_x_slots(const block_q8_1 * __restrict__ xq, block_q8_1 * __restrict__ xe,
+static __global__ void __launch_bounds__(256) repack_expand_x_slots(const block_q8_1 * __restrict__ xq, block_q8_1 * __restrict__ xe,
         const int x_stride, const int n_used) {
     const int a = blockIdx.x;
     const int * src = (const int *) (xq + (int64_t) (a / n_used) * x_stride);
@@ -5720,6 +5727,7 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
             ne02, n_tokens, n_expert_used, src1->ne[1], si1, sis1, /*write_inverse =*/ false, stream);
         CUDA_CHECK(cudaGetLastError());
         repack_tile_map<16 * TN_ID><<<1, 1024, 0, stream>>>(b, to, te, ne02);
+        CUDA_CHECK(cudaGetLastError());
     };
 
     bool capturing = false;
@@ -5905,6 +5913,7 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
             } break;
             default: GGML_ABORT("unsupported repack type");
         }
+        CUDA_CHECK(cudaGetLastError());
         return;
     }
 
@@ -5950,6 +5959,7 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
             break;
         default: GGML_ABORT("unsupported repack type");
     }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // Eligibility for the fused gate+up GLU path: both weights in the
@@ -6039,6 +6049,7 @@ bool ggml_cuda_mul_mat_id_repacked_down_reduce(ggml_backend_cuda_context & ctx,
         case 8:  launch(std::integral_constant<int, 8>{}); break;
         default: launch(std::integral_constant<int, 4>{}); break;
     }
+    CUDA_CHECK(cudaGetLastError());
     return true;
 }
 
@@ -6175,6 +6186,7 @@ void ggml_cuda_mul_mat_repacked_fused_glu(ggml_backend_cuda_context & ctx,
         const dim3 grid16((ne01 + 15) / 16, n_assign, 1);
         mul_mat_vec_q4k_repacked_glu16<5><<<grid16, 256, 0, stream>>>(wu, wg, xq, dst_d, (uint32_t) ne01, glu_op,
             ids_d, expert_stride, xs_eff, dst_s1);
+        CUDA_CHECK(cudaGetLastError());
         return;
     }
     // one row per wave: the 2-row kernel needs 51 VGPRs (4 waves/SIMD) and is
@@ -6183,6 +6195,7 @@ void ggml_cuda_mul_mat_repacked_fused_glu(ggml_backend_cuda_context & ctx,
     mul_mat_vec_q4k_repacked_glu<true, 1><<<grid, 256, 0, stream>>>(
         wu, wg, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, glu_op,
         ids_d, nullptr, nullptr, (uint32_t) ne02, expert_stride, xs_eff, dst_s1);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // ---------------------------------------------------------------------

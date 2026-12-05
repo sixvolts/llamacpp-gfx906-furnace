@@ -309,7 +309,7 @@ struct conv_step_args {
 };
 
 template <int SC>
-static __global__ void conv_step_concat_f32(const conv_step_args a) {
+static __global__ void __launch_bounds__(256) conv_step_concat_f32(const conv_step_args a) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= a.C) {
         return;

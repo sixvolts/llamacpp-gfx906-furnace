@@ -445,7 +445,7 @@ static __global__ void mul_mat_vec_f(
 // cross-warp sum (block_size/32 values padded with zeros in a 32-lane butterfly) is replayed in registers.
 // Bit-identical to the block kernel; for short rows it avoids a block, a barrier and LDS per row.
 template <int block_size>
-static __global__ void mul_mat_vec_bf16_warp_rows(
+static __global__ void __launch_bounds__(256) mul_mat_vec_bf16_warp_rows(
         const nv_bfloat16 * __restrict__ x, const float * __restrict__ y, const float * __restrict__ x_bias,
         float * __restrict__ dst, const int ncols2, const int64_t stride_row, const int nrows) {
     constexpr int warp_size = 32;

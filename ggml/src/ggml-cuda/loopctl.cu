@@ -22,7 +22,7 @@ static __device__ __forceinline__ void loop_ctl_mix_one(const float f, const flo
     dst[i] = LC_ADD(d, gm);
 }
 
-static __global__ void loop_ctl_mix_f32(
+static __global__ void __launch_bounds__(256) loop_ctl_mix_f32(
         const float * f, const float * __restrict__ g, const float * cur,
         const float * msg, float * dst, const int64_t k) {
     const int64_t i = (int64_t) blockDim.x*blockIdx.x + threadIdx.x;
@@ -43,7 +43,7 @@ void ggml_cuda_op_loop_ctl_mix(ggml_backend_cuda_context & ctx, const ggml_cuda_
 
 // one 32-lane (logical) warp per output row: the dot products are those of mul_mat_vec_f<float, float, T, 32>
 template <int T>
-static __global__ void loop_ctl_mm_f32(const ggml_cuda_loop_ctl_mm_args a) {
+static __global__ void __launch_bounds__(256) loop_ctl_mm_f32(const ggml_cuda_loop_ctl_mm_args a) {
     const int row  = blockIdx.x*(blockDim.x/WARP_SIZE) + threadIdx.x/WARP_SIZE;
     const int lane = threadIdx.x % WARP_SIZE;
     if (row >= a.E) {

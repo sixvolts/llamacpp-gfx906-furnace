@@ -112,7 +112,7 @@ static __device__ __forceinline__ void conv_store_put(char * state, const conv_s
 }
 
 template <bool slots>
-static __global__ void conv_store_f32(
+static __global__ void __launch_bounds__(256) conv_store_f32(
         const char * __restrict__ a, const char * __restrict__ b, float * __restrict__ cat, char * __restrict__ state,
         const int64_t k, const uint3 ne0, const uint3 ne1, const int n_a,
         const int64_t a_nb0, const int64_t a_nb1, const int64_t a_nb2,
@@ -139,7 +139,7 @@ static __global__ void conv_store_f32(
 // the same copy for long inputs, in 32x32 (column, channel) tiles: read along the channels (b is a transpose,
 // contiguous in the channels), write along the columns
 template <bool slots>
-static __global__ void conv_store_tiled_f32(
+static __global__ void __launch_bounds__(256) conv_store_tiled_f32(
         const char * __restrict__ a, const char * __restrict__ b, float * __restrict__ cat, char * __restrict__ state,
         const int ne0, const int nch, const int n_a,
         const int64_t a_nb0, const int64_t a_nb1, const int64_t a_nb2,

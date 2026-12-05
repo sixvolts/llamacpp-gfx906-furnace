@@ -146,7 +146,7 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
 #define CONCAT_TR_ROWS 4
 
 template <typename T>
-static __global__ void concat_dim0_copy_src0(
+static __global__ void __launch_bounds__(64) concat_dim0_copy_src0(
         const char * __restrict__ src0, char * __restrict__ dst,
         const int64_t ne00, const uint64_t nb00, const uint64_t nb01, const uint64_t nb02, const uint64_t nb03,
         const uint64_t nb1, const uint64_t nb2, const uint64_t nb3) {
@@ -159,7 +159,7 @@ static __global__ void concat_dim0_copy_src0(
 }
 
 template <typename T>
-static __global__ void concat_dim0_transpose_src1(
+static __global__ void __launch_bounds__(CONCAT_TR_TILE * CONCAT_TR_ROWS) concat_dim0_transpose_src1(
         const char * __restrict__ src1, char * __restrict__ dst,
         const int64_t ne00, const int64_t ne10, const int64_t ne11, const int64_t ne12,
         const uint64_t nb10, const uint64_t nb12, const uint64_t nb13,
@@ -241,6 +241,7 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
             src0->ne[0], src1->ne[0], src1->ne[1], src1->ne[2],
             src1->nb[0], src1->nb[2], src1->nb[3],
             dst->nb[1], dst->nb[2], dst->nb[3]);
+        CUDA_CHECK(cudaGetLastError());
     } else {
         GGML_ASSERT(!ggml_is_quantized(src0->type));
 

@@ -309,7 +309,7 @@ __global__ void topk_moe_cuda(const float *         logits,
 #pragma unroll
             for (int i = 1; i < experts_per_thread; i++) {
                 const int expert = threadIdx.x + i * warp_size;
-                if ((n_experts % warp_size == 0 || expert < n_experts) && wt[i] > max_val) {
+                if ((n_experts % warp_size == 0 || expert < n_experts) && !(taken & (1u << i)) && wt[i] > max_val) {
                     max_val    = wt[i];
                     max_expert = expert;
                 }
@@ -326,7 +326,7 @@ __global__ void topk_moe_cuda(const float *         logits,
             }
 
             if ((max_expert & (warp_size - 1)) == threadIdx.x) {
-                wt[max_expert / warp_size] = -INFINITY;
+                taken |= 1u << (max_expert / warp_size);
             }
         }
 

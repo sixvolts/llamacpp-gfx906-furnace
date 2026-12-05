@@ -18,8 +18,21 @@ static __device__ __forceinline__ uint32_t qsa_mask_key(const float x) {
 }
 
 template <typename T>
+static __device__ __forceinline__ T qsa_mask_neg_inf() {
+    if constexpr (std::is_same_v<T, half>) {
+        return __float2half(-INFINITY);
+    } else {
+        return -INFINITY;
+    }
+}
+
+template <typename T>
 static __device__ __forceinline__ bool qsa_mask_keeps(const T m) {
-    return (float) m != -INFINITY;
+    if constexpr (std::is_same_v<T, half>) {
+        return __half2float(m) != -INFINITY;
+    } else {
+        return m != -INFINITY;
+    }
 }
 
 // exclusive scan over the workgroup; *total gets the sum
@@ -258,7 +271,7 @@ static __global__ void __launch_bounds__(QSA_MASK_NT) k_qsa_mask_write(const qsa
 
     const int j0 = blockIdx.x*QSA_MASK_CHUNK;
     const int j1 = min(a.n_kv, j0 + QSA_MASK_CHUNK);
-    const T drop = (T) -INFINITY;
+    const T drop = qsa_mask_neg_inf<T>();
 
     if (all[ir]) {
         for (int j = j0 + threadIdx.x; j < j1; j += QSA_MASK_NT) {

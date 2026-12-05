@@ -3076,7 +3076,10 @@ struct test_rms_norm_mul_rope : public test_case {
 
             if (is_mrope) {
                 const int n_dims = rope_dims > 0 ? rope_dims : ne[0];
-                int sections[4] = { n_dims/3, n_dims/3, n_dims/3, 0 };
+                const int s0 = std::max(1, n_dims / 6);
+                const int s1 = std::max(1, n_dims / 6);
+                const int s2 = std::max(1, n_dims / 2 - s0 - s1);
+                int sections[4] = { s0, s1, s2, 0 };
                 a = ggml_rope_multi(ctx, a, pos, nullptr, n_dims, sections, mode, n_ctx_orig, freq_base, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
             } else if (yarn) {
                 a = ggml_rope_ext(ctx, a, pos, nullptr, ne[0], mode, n_ctx_orig, freq_base, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
@@ -4689,7 +4692,9 @@ struct test_conv_store : public test_case {
         ggml_tensor * st   = ggml_cpy(ctx, last, cell);
 
         ggml_tensor * out = ggml_ssm_conv(ctx, x, w);
-        out = ggml_add(ctx, ggml_sum(ctx, ggml_scale(ctx, st, 1.0f)), ggml_sum(ctx, out)); // the CPY right after the CONCAT
+        ggml_tensor * w_st  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_past*n_ch, n_seqs);
+        ggml_tensor * w_out = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ch, n_tokens, n_seqs);
+        out = ggml_add(ctx, ggml_sum(ctx, ggml_mul(ctx, ggml_scale(ctx, st, 1.0f), w_st)), ggml_sum(ctx, ggml_mul(ctx, out, w_out))); // the CPY right after the CONCAT
         ggml_set_name(out, "out");
         return out;
     }
@@ -13072,12 +13077,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_qsa_mask(type, 4096, 3, 1, 0, 1, 0.9f));       // only the tail
         test_cases.emplace_back(new test_qsa_mask(type, 4096, 3, 1, 7, 2, 0.9f));       // a cut inside one tie
         test_cases.emplace_back(new test_qsa_pool(type, 512, 2, 1, GGML_ROPE_TYPE_MROPE));
+        test_cases.emplace_back(new test_qsa_pool(type, 512, 8, 1, GGML_ROPE_TYPE_IMROPE));
+        test_cases.emplace_back(new test_qsa_pool(type, 510, 3, 1, GGML_ROPE_TYPE_IMROPE));
     }
 
     for (int64_t n_kv : { 8, 512, 8448, 33024 }) {
         test_cases.emplace_back(new test_qsa_score(n_kv, 4, 4, GGML_TYPE_F16));
     }
     test_cases.emplace_back(new test_qsa_score(512, 4, 2, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_qsa_score(512, 4, 1, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_qsa_score(512, 4, 8, GGML_TYPE_F16));
 
     for (ggml_type set_rows_type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
         test_cases.emplace_back(new test_rms_norm_mul_rope({ 256, 1, 1, 1 }, 1e-6f, false, true, false, GGML_ROPE_TYPE_NORMAL, false, false, set_rows_type));
@@ -13106,8 +13115,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n_tok : {1, 4, 77}) {
         for (bool sc : {false, true}) {
             for (bool tau : {false, true}) {
-                test_cases.emplace_back(new test_l2_clip({ 128, 24, n_tok, 1 }, sc, tau, 22.6f));
-                test_cases.emplace_back(new test_l2_clip({ 16, 24, n_tok, 1 }, sc, tau, 8.0f));
+                test_cases.emplace_back(new test_l2_clip({ 128, 24, n_tok, 1 }, sc, tau, sc ? 4.5f : 8.5f));
+                test_cases.emplace_back(new test_l2_clip({ 16, 24, n_tok, 1 }, sc, tau, sc ? 1.5f : 3.0f));
             }
         }
         test_cases.emplace_back(new test_l2_clip({ 128, 8, n_tok, 1 }, false, false, 0.5f)); // every row clipped
@@ -15089,6 +15098,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     test_cases.emplace_back(new test_topk_moe({256, 22, 1, 1}, 6, with_norm, bias_probs, gate, scale_w)); // Used by DeepSeek-V4
                     test_cases.emplace_back(new test_topk_moe({288, 22, 1, 1}, 8, with_norm, bias_probs, gate, scale_w)); // Used by StepFun 3.7
                     test_cases.emplace_back(new test_topk_moe({512, 1, 1, 1}, 10, with_norm, bias_probs, gate, scale_w)); // Qwen3.8-Flash-Next decode
+                    test_cases.emplace_back(new test_topk_moe({512, 3, 1, 1}, 10, with_norm, bias_probs, gate, scale_w));
+                    test_cases.emplace_back(new test_topk_moe({256, 3, 1, 1}, 40, with_norm, bias_probs, gate, scale_w));
+                    test_cases.emplace_back(new test_topk_moe({512, 2, 1, 1}, 64, with_norm, bias_probs, gate, scale_w));
                     test_cases.emplace_back(new test_topk_moe({512, 37, 1, 1}, 10, with_norm, bias_probs, gate, scale_w));
                     test_cases.emplace_back(new test_topk_moe({384,  1, 1, 1}, 6, with_norm, bias_probs, gate, scale_w)); // Used by DeepSeek-V4.1
                     test_cases.emplace_back(new test_topk_moe({384,  8, 1, 1}, 6, with_norm, bias_probs, gate, scale_w));

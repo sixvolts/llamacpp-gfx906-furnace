@@ -1321,7 +1321,7 @@ void ggml_cuda_op_qsa_pool_norm_rope(ggml_backend_cuda_context & ctx, const ggml
 // QSA indexer block scores for one query: relu(k_b . q_h) summed over heads, plus the block bias
 // one wave per block; D = 128 channels, 2 per lane
 template <int H>
-static __global__ void qsa_score_blocks_f32(
+static __global__ void __launch_bounds__(256) qsa_score_blocks_f32(
         const float * __restrict__ keys, const float * __restrict__ q, const float * __restrict__ bias,
         float * __restrict__ score, const int n_blocks, const int64_t s_key, const int64_t s_q) {
     const int lane = threadIdx.x % 64;

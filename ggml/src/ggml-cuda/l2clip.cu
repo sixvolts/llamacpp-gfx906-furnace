@@ -13,7 +13,7 @@
 #endif
 
 template <bool has_scale, bool has_tau>
-static __global__ void l2_clip_f32(
+static __global__ void __launch_bounds__(512) l2_clip_f32(
         const float * __restrict__ x, const float * __restrict__ s, const float * __restrict__ tau, float * __restrict__ dst,
         const int ncols, const uint3 s_nrows, const int s_stride, const uint3 tau_div,
         const float n_scale, const float n_bias, const float threshold, const float cmin, const float cmax) {
@@ -90,7 +90,7 @@ void ggml_cuda_op_l2_clip(ggml_backend_cuda_context & ctx, const ggml_cuda_l2_cl
     GGML_ASSERT(ncols <= INT32_MAX && nrows <= INT32_MAX);
 
     // same block size as sum_rows_f32_cuda
-    const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
     const int block = (nrows / nsm) < 2 ? 512 : (ncols < 1024 ? 32 : 128);
 
     const uint3 s_nrows  = init_fastdiv_values(a.scale ? (uint32_t) ggml_nrows(a.scale) : 1u);

@@ -97,7 +97,7 @@ static void solve_tri_f32_cublas(ggml_backend_cuda_context & ctx,
 #    pragma clang diagnostic ignored "-Wpass-failed"
 #endif  // __clang__
 template <int n_template, int k_template>
-static __global__ void solve_tri_f32_fast(const float * __restrict__ A,
+static __global__ void __launch_bounds__(WARP_SIZE * MAX_K_BLOCK, 1) solve_tri_f32_fast(const float * __restrict__ A,
                                           const float * __restrict__ B,
                                           float * __restrict__ X,
                                           const uint3  ne02,

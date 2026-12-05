@@ -2963,7 +2963,7 @@ struct common_spec_cost_policy {
                 const double d = v.size() >= 2 ? v.back() - v[v.size() - 2] : slope0*v[0];
                 for (int32_t k = 1; k <= cap; ++k) {
                     const int32_t n = (int32_t) v.size();
-                    fixed_us[k] = k <= n ? v[k - 1] : v.back() + d*(k - n);
+                    fixed_us[k] = std::max(k <= n ? v[k - 1] : v.back() + d*(k - n), 1e-3);
                 }
             }
         }

@@ -913,7 +913,7 @@ static __global__ void __launch_bounds__(256) fattn_gather_compact(
 }
 
 // one wave per selected column: the K and V rows of every head, plus the mask value of every mask row
-static __global__ void fattn_gather_rows(
+static __global__ void __launch_bounds__(256) fattn_gather_rows(
         const char * __restrict__ K, const char * __restrict__ V, const half * __restrict__ mask, const int32_t * __restrict__ idx,
         char * __restrict__ Kg, char * __restrict__ Vg, half * __restrict__ maskg,
         const int n_head, const int row_k, const int row_v,
@@ -1041,7 +1041,7 @@ static __global__ void __launch_bounds__(256, D == 256 && G == 12 ? 2 : 1) fattn
     for (int h = wave; h < G; h += 4) {
         const int cell = cells[lane];
         const float mk = cell >= 0 ? (mask ? __half2float(mask[cell]) : 0.0f) : -INFINITY;
-        const float v  = cell >= 0 ? ((sp[0][h][lane] + sp[1][h][lane]) + (sp[2][h][lane] + sp[3][h][lane])) + mk : -INFINITY;
+        const float v  = (cell >= 0 && mk > -INFINITY) ? ((sp[0][h][lane] + sp[1][h][lane]) + (sp[2][h][lane] + sp[3][h][lane])) + mk : -INFINITY;
         const float m  = warp_reduce_max<64>(v);
         const float p  = v == -INFINITY ? 0.0f : expf(v - m);
         const float l  = warp_reduce_sum<64>(p);

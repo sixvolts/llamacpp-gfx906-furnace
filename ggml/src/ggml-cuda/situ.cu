@@ -3,7 +3,7 @@
 // situ(g, u) = b*tanh(g/b)*sigmoid(g) * lb*tanh(u/lb), with the expressions of scale_f32, op_tanh,
 // op_sigmoid and op_mul and no contraction, so the result matches the 9 separate ops (the SCALE ops have
 // bias 0, where scale*x + bias rounds the same with or without contraction)
-static __global__ void situ_f32(
+static __global__ void __launch_bounds__(256) situ_f32(
         const char * __restrict__ g, const char * __restrict__ u, float * __restrict__ dst, const int64_t k,
         const uint3 ne0, const uint3 ne1, const uint3 ne2,
         const int64_t g_nb1, const int64_t g_nb2, const int64_t g_nb3,

@@ -5,7 +5,7 @@
 // one block per (token, state): normalizes the state with the reduction of rms_norm_f32 (vector or
 // scalar path, as upstream would launch it) and writes it to each layout
 template <bool vec>
-static __global__ void mix_prep_f32(const ggml_cuda_mix_prep_srcs srcs, float * __restrict__ dst, float * __restrict__ dst_t,
+static __global__ void __launch_bounds__(1024) mix_prep_f32(const ggml_cuda_mix_prep_srcs srcs, float * __restrict__ dst, float * __restrict__ dst_t,
         const int ncols, const int nstates, const float eps) {
     const int t   = blockIdx.x;
     const int j   = blockIdx.y;

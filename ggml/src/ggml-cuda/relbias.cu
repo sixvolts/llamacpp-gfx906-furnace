@@ -89,7 +89,7 @@ static __global__ void rel_bias_x8_f32(
 // into LDS by sequential fma over k from 0, the order of the rocBLAS F32 GEMM on RDNA2 for K = 16 (the padded row
 // is fma(0, r[k], s), like the GEMM over the zero row), then gathers like rel_bias_f32
 template <typename T_mask, typename T_dst, bool vec>
-static __global__ void rel_bias_gemm_f32(
+static __global__ void __launch_bounds__(256) rel_bias_gemm_f32(
         const char * __restrict__ w, const int64_t w_nb1, const int n_w,
         const char * __restrict__ r, const int64_t r_nb1, const int64_t r_nb2, const int n_dist,
         const char * __restrict__ sink, const char * __restrict__ pos, const char * __restrict__ mask, T_dst * __restrict__ dst,

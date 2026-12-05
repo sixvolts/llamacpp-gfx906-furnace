@@ -424,7 +424,7 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 }
 
 template <typename idx_t>
-static __global__ void k_set_rows_kv_rms(const ggml_cuda_set_rows_kv_rms_args a) {
+static __global__ void __launch_bounds__(32) k_set_rows_kv_rms(const ggml_cuda_set_rows_kv_rms_args a) {
     const int t   = blockIdx.x;
     const int h   = blockIdx.y;
     const int tid = threadIdx.x;
@@ -444,14 +444,13 @@ static __global__ void k_set_rows_kv_rms(const ggml_cuda_set_rows_kv_rms_args a)
     }
 
     // rms_norm_f32<float, 32, 1, true>
-    __shared__ float s_sum[32];
     float4 xs = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float tmp = 0.0f;
     if (tid < n4) {
         xs = ((const float4 *) (a.v + t*a.v_s2 + h*a.v_s1))[tid];
         tmp += rms_norm_sumsq4(xs);
     }
-    tmp = block_reduce<block_reduce_method::SUM, 32>(tmp, s_sum);
+    tmp = block_reduce<block_reduce_method::SUM, 32>(tmp, (float *) nullptr);
     const float scale = rsqrtf(tmp / a.d + a.eps);
     if (tid < n4) {
         // rounded to f32 (the RMS_NORM output), then to f16. On AMD the product and the conversion would

@@ -568,7 +568,7 @@ static __device__ __forceinline__ int ggml_gcn_xfer_xor_i32(const int x) {
                      "s_nop 1\n"
                      "v_mov_b32_dpp %0, %1 row_shl:4 row_mask:0xf bank_mask:0x5\n"
                      "v_mov_b32_dpp %0, %1 row_shr:4 row_mask:0xf bank_mask:0xa\n"
-                     : "=v"(d) : "v"(x) : "memory");
+                     : "=&v"(d) : "v"(x) : "memory");
     } else if constexpr (off == 8) {
         asm volatile("s_nop 4\n"
                      "v_mov_b32_dpp %0, %1 row_ror:8 row_mask:0xf bank_mask:0xf"

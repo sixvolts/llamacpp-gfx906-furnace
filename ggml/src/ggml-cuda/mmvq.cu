@@ -851,12 +851,12 @@ static __global__ void mul_mat_vec_q(
         for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp[j][i] += vec_dot_q_cuda(
-                    vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                const int row_off = rows_per_cuda_block == 1 ? row0 : min(row0 + i, stride_col_dst - 1);
+                const int kbx_row = sample_x*stride_sample_x + channel_x*stride_channel_x + row_off*stride_row_x + kbx;
+                tmp[j][i] += vec_dot_q_cuda(vx, &y[j*stride_col_y + kby], kbx_row, kqs);
                 if constexpr (has_fusion) {
                     if (use_gate) {
-                        tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        tmp_gate[j][i] += vec_dot_q_cuda(vgate, &y[j*stride_col_y + kby], kbx_row, kqs);
                     }
                 }
             }
@@ -1164,7 +1164,8 @@ static __global__ void mul_mat_vec_q_multi(
         for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp[j][i] += vec_dot_q_cuda(vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                const int row_i = rows_per_cuda_block == 1 ? row0 : min(row0 + i, nrows - 1);
+                tmp[j][i] += vec_dot_q_cuda(vx, &y[j*stride_col_y + kby], row_i*stride_row_x + kbx, kqs);
             }
         }
     }
