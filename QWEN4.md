@@ -2,7 +2,7 @@
 
 [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) on a single 32 GB MI50
 (gfx906), with Unsloth's UD-Q4_K_XL GGUF and the model's built-in MTP head as the speculative
-drafter: about 75 t/s plain decode, 96-100 t/s on average with MTP, 860-1120 t/s prefill, and
+drafter: about 77 t/s plain decode, about 100 t/s on average with MTP, 1120 t/s prefill, and
 128k context on the card (256k with one setting changed). The n-gram embedding table ("engram",
 11.5 GB) stays in system RAM. The same model on a Radeon PRO V620 with the sibling fork is
 described in
@@ -116,8 +116,18 @@ and has not been tested on this fork.
   --host 127.0.0.1 --port 8080
 ```
 
-and open `http://127.0.0.1:8080`. The first request after start is slow while GPU kernels are
-prepared and the n-gram table is read from disk; later ones run at full speed.
+and open `http://127.0.0.1:8080`. The first request after start is slower while GPU kernels are
+prepared.
+
+The n-gram table is read row by row, a few rows per token, so prefill is fast only while the table
+is in RAM (the page cache): a row that is not costs one disk read. The fork's loader takes care of
+that: it reads the other weights from the file instead of memory-mapping them and drops them from
+the page cache once they are on the card, then reads the table into the page cache in the
+background. That takes 10-30 s after the server is up, depending on the disk; requests in that
+window prefill more slowly. `LLAMA_LAZY_PREFETCH=0` turns this off. Stock upstream maps the 24.7 GB
+model file; unless the machine's RAM holds both files (36 GB) besides everything else, that pushes
+the table out of the page cache, and prefill then reads rows from disk until a prompt's rows have
+been read once.
 
 - **Context.** VRAM with the MTP head loaded (`rocm-smi`):
 
@@ -146,38 +156,38 @@ already in the context):
 
 | depth | pp512 t/s | tg128 t/s |
 |---|---|---|
-| 0 | 861 | 75.1 |
-| 8k | 769 | 70.1 |
-| 32k | 725 | 67.4 |
-| 250k | 543 | 48.5 |
+| 0 | 1119 | 77.8 |
+| 8k | 964 | 73.6 |
+| 32k | 921 | 70.4 |
+| 250k | 684 | 50.0 |
 
-The 250k row ran with `GGML_CUDA_REPACK_Q4_K=0` (needed to fit that context, section 4).
-Prefill on this card varies between runs of the same build: most runs measure about 865 t/s at
-depth 0, some about 1120, with nothing else changed. Decode varies less, within about 5%.
+The 250k row ran with `GGML_CUDA_REPACK_Q4_K=0` (needed to fit that context, section 4). All rows
+are with the n-gram table in the page cache (section 4); with it read from disk instead, the same
+card measured 490-860 t/s at depth 0.
 
 With MTP (`llama-server`, 256-token replies, thinking off, 6 prompts, 2 runs each; `rag` quotes
 from a document in the prompt, `code_edit` rewrites code it was given):
 
 | MTP draft | temp | math | code | list | prose | code_edit | rag | mean | accepted |
 |---|---|---|---|---|---|---|---|---|---|
-| none | 0 | 62.8 | 63.5 | 60.4 | 67.5 | 75.3 | 73.9 | 67.2 | |
-| 1 | 0 | 90.3 | 94.5 | 100.4 | 70.2 | 99.5 | 97.9 | 92.1 | 91% |
-| 2 | 0 | 101.6 | 102.1 | 91.9 | 68.1 | 105.5 | 106.7 | 96.0 | 70% |
-| 3 | 0 | 85.1 | 82.6 | 77.4 | 61.0 | 95.4 | 98.5 | 83.4 | 52% |
-| adaptive up to 4 | 0 | 92.4 | 91.2 | 87.6 | 70.6 | 99.0 | 98.1 | 89.8 | 67% |
-| none | 1.0 | 72.8 | 73.1 | 77.0 | 66.2 | 75.5 | 74.8 | 73.2 | |
-| 1 | 1.0 | 85.8 | 78.2 | 101.6 | 65.6 | 99.8 | 98.1 | 88.2 | 88% |
-| 2 | 1.0 | 99.5 | 94.6 | 104.1 | 73.7 | 111.2 | 115.0 | 99.7 | 67% |
-| 3 | 1.0 | 85.9 | 76.8 | 86.6 | 55.7 | 101.7 | 104.4 | 85.2 | 49% |
-| adaptive up to 4 | 1.0 | 91.0 | 86.1 | 93.0 | 68.2 | 100.4 | 99.3 | 89.7 | 65% |
+| none | 0 | 75.5 | 75.6 | 75.8 | 75.9 | 75.2 | 74.3 | 75.4 | |
+| 1 | 0 | 95.9 | 96.0 | 99.8 | 85.6 | 99.0 | 97.6 | 95.6 | 92% |
+| 2 | 0 | 103.8 | 103.5 | 102.1 | 79.0 | 112.2 | 111.7 | 102.1 | 70% |
+| 3 | 0 | 91.5 | 90.5 | 85.8 | 69.2 | 105.5 | 105.8 | 91.4 | 52% |
+| adaptive up to 4 | 0 | 92.3 | 92.0 | 91.2 | 70.3 | 98.9 | 98.9 | 90.6 | 65% |
+| none | 1.0 | 76.7 | 76.7 | 76.8 | 76.4 | 76.1 | 75.2 | 76.3 | |
+| 1 | 1.0 | 97.8 | 92.8 | 101.3 | 82.6 | 99.6 | 99.5 | 95.6 | 88% |
+| 2 | 1.0 | 102.9 | 95.9 | 103.7 | 77.5 | 112.2 | 115.9 | 101.4 | 67% |
+| 3 | 1.0 | 94.3 | 83.8 | 86.8 | 65.8 | 103.3 | 110.6 | 90.8 | 49% |
+| adaptive up to 4 | 1.0 | 90.9 | 86.4 | 93.3 | 68.2 | 100.4 | 101.9 | 90.2 | 63% |
 
 Temperature 1.0 used the model card's sampling (top-p 0.95, top-k 20). The MTP head accepts most
-of its first token (about 90%), so even a 1-token draft gains 20-40%. Free-form prose gains
+of its first token (about 90%), so even a 1-token draft gains about 25%. Free-form prose gains
 least.
 
-Compared with a V620 on the sibling fork, the MI50 decodes faster (75 against 63 t/s; decode of
+Compared with a V620 on the sibling fork, the MI50 decodes faster (78 against 64 t/s; decode of
 a 3B-active model is mostly memory bandwidth, and the MI50 has 1 TB/s against 512 GB/s) and
-prefills at roughly half its rate (860-1120 against 2015 t/s).
+prefills at roughly half its rate (1120 against 2015 t/s).
 
 ## 6. Settings
 
@@ -206,7 +216,7 @@ faster.
 |---|---|
 | process aborts, printing a list of `TensileLibrary` files | rocBLAS was called on gfx906: an upstream build, or another program on ROCm 7.x |
 | out of memory at `-c 262144` | the repacked weights are 1.1 GiB larger: set `GGML_CUDA_REPACK_Q4_K=0` (section 4) |
-| prefill much slower than above, varying a lot | the n-gram table is not in the page cache and rows come from disk: the machine is short of free RAM, or the server runs under a memory limit (for example `systemd-run -p MemoryMax=...`) of less than about 16 GB. The table's page cache counts against such a limit |
+| prefill much slower than above | the n-gram table is not in the page cache and rows come from disk: within 10-30 s of start (section 4), the machine is short of free RAM (the table needs 11.5 GB), the server runs under a memory limit (for example `systemd-run -p MemoryMax=...`) of less than about 16 GB, since the table's page cache counts against it, or `LLAMA_LAZY_PREFETCH=0` is set |
 | request fails with `Conflicting thinking settings` | `reasoning_effort: "off"`: use `enable_thinking: false` instead (section 6) |
 | out of memory at start with plenty free | an environment variable named `TEMP` is set: ROCm reads it as its temporary directory. Unset it |
 | two servers on one machine get killed by the OOM killer | each llama-server keeps a prompt cache of up to 8 GiB in RAM by default: add `--cache-ram 0` (or a smaller value) |

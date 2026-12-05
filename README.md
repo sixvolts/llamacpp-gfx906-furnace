@@ -101,14 +101,16 @@ Updated 2026-12-04: `gfx906-perf` runs
 [#33626](https://github.com/ggml-org/llama.cpp/pull/33626)), on the fork's existing gfx906
 kernels. The 11.5 GB n-gram ("engram") table stays in system RAM
 (`-ot per_layer_token_embd=CPU`); the model and its MTP head fit on the card with 128k of context
-(256k with `GGML_CUDA_REPACK_Q4_K=0`).
+(256k with `GGML_CUDA_REPACK_Q4_K=0`). Updated 2026-12-05: with the table in system RAM, the
+loader now reads the other weights instead of mapping them and keeps the table in the page cache,
+so prefill no longer drops to 490-860 t/s when the table's rows come from disk.
 
 | one MI50 32 GB, `-fa on` | t/s |
 |---|---:|
-| pp512 / tg128 | 861-1120 / 75.1 |
-| pp512 / tg128 at 32k depth | 725 / 67.4 |
-| MTP (2 tokens), server, 6-prompt mean, temperature 0 | 96.0 (67.2 without) |
-| MTP (2 tokens), server, 6-prompt mean, temperature 1.0 | 99.7 (73.2 without) |
+| pp512 / tg128 | 1119 / 77.8 |
+| pp512 / tg128 at 32k depth | 921 / 70.4 |
+| MTP (2 tokens), server, 6-prompt mean, temperature 0 | 102.1 (75.4 without) |
+| MTP (2 tokens), server, 6-prompt mean, temperature 1.0 | 101.4 (76.3 without) |
 
 Download, build, server flags, VRAM by context and settings:
 [QWEN4.md](QWEN4.md).
