@@ -12,6 +12,7 @@ and validated against the canonical paths (KL divergence against an
 unfused single-token baseline, test-backend-ops cases, a single-op
 reference check for the repacked kernels).
 
+December 2026: Added first-pass tuning for inkling-2-mini and Qwen4-35b
 Recently updated for Qwen-3.8-flash-next (9/28)
 
 Branches:
