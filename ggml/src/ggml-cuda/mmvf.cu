@@ -147,6 +147,7 @@ static __global__ void mul_mat_vec_f(
         }
     }
 
+    if (channel_x >= 0) {
     if constexpr (std::is_same_v<T, float>) {
         const float2 * y2 = (const float2 *) y;
         const float2 * x2 = (const float2 *) x;
@@ -349,6 +350,7 @@ static __global__ void mul_mat_vec_f(
     } else {
         static_assert(std::is_same_v<T, void>, "unsupported type");
     }
+    }
 
     ggml_cuda_pdl_lc();
 #pragma unroll
@@ -393,6 +395,10 @@ static __global__ void mul_mat_vec_f(
     float value = sumf[tid];
 
     if constexpr (has_fusion) {
+        if (ids && channel_x < 0) {
+            dst[tid*stride_col_dst + row] = 0.0f;
+            return;
+        }
         if (use_scale) {
             value *= x_scale[ids ? channel_x : 0];
         }
