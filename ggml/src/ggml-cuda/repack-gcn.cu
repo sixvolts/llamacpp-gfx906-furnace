@@ -5129,11 +5129,21 @@ static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
         float * dst_d, const int64_t ne00, const int64_t ne01, const int64_t ne11,
         const int64_t x_stride, cudaStream_t stream) {
     static const bool no_nc = getenv("GGML_CUDA_NO_Q8_NC") != nullptr;
+    // Few long rows (e.g. qwen4exp hc down, 8192x260 / 10240x320): split-K across workgroups beats
+    // q8_lds_nc_dispatch and the tile GEMM up to 64 columns; chunk in slices of up to 16 columns.
+    if (!no_nc && src0->type == GGML_TYPE_Q8_0 && ne01 <= 1024 && ne00 >= 4096 && ne11 > 16 && ne11 <= 64) {
+        for (int64_t c0 = 0; c0 < ne11; c0 += 16) {
+            const int64_t nc = std::min<int64_t>(16, ne11 - c0);
+            ggml_cuda_mul_mat_repacked_slice(ctx, src0, w, xq + c0 * x_stride, dst_d + c0 * ne01, ne00, ne01, nc, x_stride, stream);
+        }
+        return;
+    }
     // 9..32 columns on a small matrix (MTP eh_proj flattened over n_hc x tokens: 16-24 columns on
     // 13 MB): the staged kernel over column chunks of <= 8 re-reads the weight per chunk but stays
     // far below the tile GEMM (417 us) or the generic 16-column kernel (303 us) at this size
     static const bool no_chunk = getenv("GGML_CUDA_NO_Q8_NC_CHUNK") != nullptr;
     if (!no_chunk && !no_nc && src0->type == GGML_TYPE_Q8_0 && ne11 > 8 && ne11 <= 32 && ne00 * ne01 <= (int64_t) 64 << 20 &&
+            !(ne01 <= 1024 && ne00 >= 4096) &&
             ne01 % 4 == 0 && ne00 / 32 > 32) {
         for (int64_t c0 = 0; c0 < ne11; c0 += 8) {
             const int64_t nc = std::min<int64_t>(8, ne11 - c0);
@@ -5696,10 +5706,12 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
     const int     si1         = ids->nb[1] / sizeof(int32_t);
     const int     sis1        = src1->nb[2] / src1->nb[1];
 
-    // a few tokens (speculative verify): run the per-slot decode kernels over all n_tokens*n_used slots
-    // instead of the routed tile GEMM, whose fixed cost dominates at this size
+    // a few tokens (speculative verify / concurrent decode): run the per-slot decode kernels over all
+    // n_tokens*n_used slots instead of the routed tile GEMM, whose fixed cost dominates up to 24 tokens
+    // on 256-expert MoEs (<= 0.75 tok/expert avg) and 16 tokens otherwise.
     static const bool no_small = getenv("GGML_CUDA_NO_MOE_SMALL") != nullptr;
-    const bool small = !no_small && n_tokens > 1 && n_tokens <= 16 &&
+    const int64_t small_max = (n_expert_used > 0 && ne02 >= 256 && ne02 / n_expert_used >= 24) ? 24 : 16;
+    const bool small = !no_small && n_tokens > 1 && n_tokens <= small_max &&
         (src1->ne[1] == 1 || (src1->ne[1] == n_expert_used && sis1 == n_expert_used));
 
     // batch: grouped tile GEMM, thin 16-token tiles (MoE routing spreads
@@ -6002,10 +6014,13 @@ bool ggml_cuda_repack_should_fuse_glu(const ggml_tensor * up, const ggml_tensor 
         static const bool no_small = getenv("GGML_CUDA_NO_MOE_SMALL") != nullptr;
         const ggml_tensor * ids = up->src[2];
         const int64_t n_tokens = x->ne[2];
+        const int64_t n_expert_used = ids->ne[0];
+        const int64_t ne02 = wu->ne[2];
+        const int64_t small_max = (n_expert_used > 0 && ne02 >= 256 && ne02 / n_expert_used >= 24) ? 24 : 16;
         return ids->ne[1] == n_tokens && glu->ne[2] == n_tokens && glu->ne[3] == 1 &&
             glu->nb[1] == (size_t) glu->ne[0] * sizeof(float) &&
             glu->nb[2] == glu->nb[1] * glu->ne[1] &&
-            (n_tokens == 1 || (!no_small && n_tokens <= 16 && x->ne[1] == 1));
+            (n_tokens == 1 || (!no_small && n_tokens <= small_max && x->ne[1] == 1));
     }
     return x->ne[1] == 1 && x->ne[2] == 1 && ggml_is_contiguous(glu); // dense: one column, single slice
 }

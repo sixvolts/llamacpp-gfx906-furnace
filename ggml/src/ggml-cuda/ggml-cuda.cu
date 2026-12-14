@@ -3471,8 +3471,10 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
 
     static const bool no_f32_nc = getenv("GGML_CUDA_NO_F32_NC") != nullptr;
-    // 2-8 columns (speculative verify): the same two shapes, each weight row read once for all columns
-    if (!no_f32_nc && GGML_CUDA_CC_IS_GCN(cc) && src0->type == GGML_TYPE_F32 && ne11 >= 2 && ne11 <= 16 && ne00 >= 1024 &&
+    // 2..16 columns (and chunked up to 128 for few-row gates or 32 for routers): each weight row
+    // read once per chunk, avoiding rocBLAS's 25x slowdown on skinny F32 shapes (e.g. 2048x1).
+    const int64_t f32_nc_max = (ne01 <= 16 && ne00 >= 2048) ? 128 : (ne01 <= 1024 ? 32 : 16);
+    if (!no_f32_nc && GGML_CUDA_CC_IS_GCN(cc) && src0->type == GGML_TYPE_F32 && ne11 >= 2 && ne11 <= f32_nc_max && ne00 >= 1024 &&
             ne00 % 4 == 0 && ne01 <= 16384 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
             nb00 == sizeof(float) && nb10 == sizeof(float) && nb01 % 16 == 0 && nb11 % 16 == 0 && nb0 == sizeof(float) &&
             (uintptr_t) src0->data % 16 == 0 && (uintptr_t) src1->data % 16 == 0) {
@@ -3483,37 +3485,51 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         const int64_t sx  = nb11 / sizeof(float);
         const int64_t sy  = nb1  / sizeof(float);
         const int rows_per_block = 256 / warp_size;
-        auto launch = [&](auto nc) {
-            constexpr int NC = decltype(nc)::value;
-            if (ne01 <= 16 && ne00 >= 2048) {
-                gcn_f32_matvec_fewrows_nc<NC><<<ne01, 1024, 0, ctx.stream()>>>(A, x, y, (int) ne00, lda, sx, sy);
-            } else {
-                static const bool no_chunk = getenv("GGML_CUDA_NO_F32_ROWS_CHUNK") != nullptr;
-                const int nblk = (ne01 + rows_per_block - 1) / rows_per_block;
-                if (!no_chunk && warp_size == 64) {
-                    constexpr int CH = NC <= 3 ? 9 : NC <= 5 ? 6 : 4;
-                    gcn_f32_matvec_rows_chunk<NC, CH><<<nblk, 256, 0, ctx.stream()>>>(A, x, y, (int) ne00, lda, (int) ne01, sx, sy);
+        for (int64_t c0 = 0; c0 < ne11; c0 += 16) {
+            const int64_t nc_cur = std::min<int64_t>(16, ne11 - c0);
+            const float * x_c = x + c0 * sx;
+            float       * y_c = y + c0 * sy;
+            if (nc_cur == 1) {
+                if (ne01 <= 16 && ne00 >= 2048) {
+                    gcn_f32_matvec_fewrows<<<ne01, 1024, 0, ctx.stream()>>>(A, x_c, y_c, (int) ne00, lda);
                 } else {
-                    gcn_f32_matvec_rows_nc<NC><<<nblk, 256, 0, ctx.stream()>>>(A, x, y, (int) ne00, lda, (int) ne01, sx, sy);
+                    const int nblk = (ne01 + rows_per_block - 1) / rows_per_block;
+                    gcn_f32_matvec_rows_chunk<1, 9><<<nblk, 256, 0, ctx.stream()>>>(A, x_c, y_c, (int) ne00, lda, (int) ne01, 0, 0);
                 }
+                continue;
             }
-        };
-        switch (ne11) {
-            case 2:  launch(std::integral_constant<int, 2>{}); break;
-            case 3:  launch(std::integral_constant<int, 3>{}); break;
-            case 4:  launch(std::integral_constant<int, 4>{}); break;
-            case 5:  launch(std::integral_constant<int, 5>{}); break;
-            case 6:  launch(std::integral_constant<int, 6>{}); break;
-            case 7:  launch(std::integral_constant<int, 7>{}); break;
-            case 8:  launch(std::integral_constant<int, 8>{}); break;
-            case 9:  launch(std::integral_constant<int, 9>{}); break;
-            case 10: launch(std::integral_constant<int, 10>{}); break;
-            case 11: launch(std::integral_constant<int, 11>{}); break;
-            case 12: launch(std::integral_constant<int, 12>{}); break;
-            case 13: launch(std::integral_constant<int, 13>{}); break;
-            case 14: launch(std::integral_constant<int, 14>{}); break;
-            case 15: launch(std::integral_constant<int, 15>{}); break;
-            default: launch(std::integral_constant<int, 16>{}); break;
+            auto launch = [&](auto nc) {
+                constexpr int NC = decltype(nc)::value;
+                if (ne01 <= 16 && ne00 >= 2048) {
+                    gcn_f32_matvec_fewrows_nc<NC><<<ne01, 1024, 0, ctx.stream()>>>(A, x_c, y_c, (int) ne00, lda, sx, sy);
+                } else {
+                    static const bool no_chunk = getenv("GGML_CUDA_NO_F32_ROWS_CHUNK") != nullptr;
+                    const int nblk = (ne01 + rows_per_block - 1) / rows_per_block;
+                    if (!no_chunk && warp_size == 64) {
+                        constexpr int CH = NC <= 3 ? 9 : NC <= 5 ? 6 : 4;
+                        gcn_f32_matvec_rows_chunk<NC, CH><<<nblk, 256, 0, ctx.stream()>>>(A, x_c, y_c, (int) ne00, lda, (int) ne01, sx, sy);
+                    } else {
+                        gcn_f32_matvec_rows_nc<NC><<<nblk, 256, 0, ctx.stream()>>>(A, x_c, y_c, (int) ne00, lda, (int) ne01, sx, sy);
+                    }
+                }
+            };
+            switch (nc_cur) {
+                case 2:  launch(std::integral_constant<int, 2>{}); break;
+                case 3:  launch(std::integral_constant<int, 3>{}); break;
+                case 4:  launch(std::integral_constant<int, 4>{}); break;
+                case 5:  launch(std::integral_constant<int, 5>{}); break;
+                case 6:  launch(std::integral_constant<int, 6>{}); break;
+                case 7:  launch(std::integral_constant<int, 7>{}); break;
+                case 8:  launch(std::integral_constant<int, 8>{}); break;
+                case 9:  launch(std::integral_constant<int, 9>{}); break;
+                case 10: launch(std::integral_constant<int, 10>{}); break;
+                case 11: launch(std::integral_constant<int, 11>{}); break;
+                case 12: launch(std::integral_constant<int, 12>{}); break;
+                case 13: launch(std::integral_constant<int, 13>{}); break;
+                case 14: launch(std::integral_constant<int, 14>{}); break;
+                case 15: launch(std::integral_constant<int, 15>{}); break;
+                default: launch(std::integral_constant<int, 16>{}); break;
+            }
         }
         CUDA_CHECK(cudaGetLastError());
         return;

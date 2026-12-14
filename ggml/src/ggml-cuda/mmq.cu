@@ -139,6 +139,11 @@ static int ggml_cuda_mmq_get_J_best(
     int ntiles_J_best = INT_MAX;
 
     for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
+        // On GCN (gfx906), odd-multiple-of-8 J tiles (24, 40, ...) measure 3-6x slower than the next multiple of 16.
+        if (GGML_CUDA_CC_IS_GCN(cc) && J > 8 && (J % 16) != 0 &&
+                ggml_cuda_mmq_get_config(type, J + 8, fallback, cc, prec_src1).type != GGML_TYPE_COUNT) {
+            continue;
+        }
         const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
         if (config.type == GGML_TYPE_COUNT) {
             continue;
