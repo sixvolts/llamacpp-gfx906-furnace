@@ -444,6 +444,10 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
     }
 
     switch (op->op) {
+        case GGML_OP_CUSTOM: {
+            const char * id = ggml_internal_op_id(op);
+            return id == NULL || ggml_cpu_internal_op_supported(id);
+        }
         case GGML_OP_CPY:
         case GGML_OP_SET_ROWS:
             return
