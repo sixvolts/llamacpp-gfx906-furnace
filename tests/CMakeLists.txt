@@ -366,6 +366,9 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
 endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+
+# the internal ops of the MoE expert cache, on the devices that have them
+llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
 if ((GGML_HIP OR GGML_CUDA) AND NOT GGML_BACKEND_DL)
     llama_build(test-repack-bench.cpp)
     llama_build_and_test(test-repack-host.cpp)

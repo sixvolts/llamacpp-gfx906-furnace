@@ -1664,6 +1664,9 @@ struct ggml_cuda_q8_1_cache {
 bool ggml_cuda_bounce_h2d(int device, void * dst, const void * src, size_t size);
 #endif
 
+// defined in internal-ops.cuh
+struct ggml_cuda_internal_async;
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1712,6 +1715,7 @@ struct ggml_backend_cuda_context {
     explicit ggml_backend_cuda_context(int device);
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
+    std::unique_ptr<ggml_cuda_internal_async> internal_async;
     ggml_cuda_q8_1_cache                      q8_1_cache;   // cleared at the start of every graph evaluation
     std::vector<const ggml_tensor *>          mmvq_multi_pending; // computed ahead by a multi matvec, skipped when reached
 

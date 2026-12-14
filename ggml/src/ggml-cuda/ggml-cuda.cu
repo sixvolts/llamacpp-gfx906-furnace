@@ -880,7 +880,8 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(g
 ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
     device(device),
     name(GGML_CUDA_NAME + std::to_string(device)),
-    concurrent_stream_context(std::make_unique<ggml_cuda_stream_context>()) {
+    concurrent_stream_context(std::make_unique<ggml_cuda_stream_context>()),
+    internal_async(std::make_unique<ggml_cuda_internal_async>()) {
 }
 
 #ifdef USE_CUDA_GRAPH
@@ -9303,7 +9304,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
-                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active) {
+                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     chunk_end = i + chunk_size;
@@ -9368,9 +9369,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 ggml_cuda_repack_xq_invalidate(*cuda_ctx, node);
                 cuda_ctx->q8_1_cache.invalidate(node);
                 cuda_ctx->cur_cgraph = cgraph;
+                ggml_cuda_internal_async_join(*cuda_ctx, node);
+
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i, is_concurrent_event_active);
                 if (nodes_to_skip < 0) {
                     continue; // node computed, no neighbours taken
+                }
+
+                // only the first node of a fused group can join
+                for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
+                    GGML_ASSERT(!ggml_cuda_internal_async_reads(*cuda_ctx, cgraph->nodes[j]));
                 }
 
                 if (nodes_to_skip != 0) {
@@ -9452,6 +9460,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     try_launch_concurrent_event(node);
                }
             }
+
+            ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
         }
         // every conv_store deferred to a later conv (ggml_cuda_defer_conv_store) ran with it
         GGML_ASSERT(cuda_ctx->conv_store_pending.empty());
