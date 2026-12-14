@@ -1250,7 +1250,11 @@ struct llama_moe_cache::impl {
         // the state on the device, for the groups that the device can look up: per-expert scales are not in memory that it reads
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
-            if (!in_graph || g.n_slots == 0) {
+            device & d = devices[g.id];
+            // on ROCm/HIP, host lookup + SDMA async copy is ~8-9% faster than in-graph split MUL_MAT_ID + side-stream fills
+            // on gfx906/gfx1030, so keep in-graph opt-in via LLAMA_MOE_CACHE_IN_GRAPH=1
+            const bool rocm_default_off = env_in_graph == nullptr && strncmp(ggml_backend_name(d.backend), "ROCm", 4) == 0;
+            if (!in_graph || rocm_default_off || g.n_slots == 0) {
                 continue;
             }
             const int64_t n_expert = g.ref[0]->ne[2];
@@ -1271,7 +1275,6 @@ struct llama_moe_cache::impl {
                 g.dev = {};
                 continue;
             }
-            device & d = devices[g.id];
             g.dev.buf = llama_memory_bufs::alloc_buf(g.dev.ctx.get(), d.buft, no_alloc, "MoE cache state");
             g.dev.ok  = true;
             if (no_alloc) {
