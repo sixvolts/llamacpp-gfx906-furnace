@@ -47,9 +47,9 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
 //   last_use I64 [n_expert, n_layer]: clock of the layer at the last use of each expert, -1 if not used
 //   clock    I64 [n_layer + 2]: tokens seen by each layer, then the hits and the misses of all layers
 //   decay    F32 [n_decay + n_class]: decay of the CRF after d tokens, then the least CRF of each class
-// the kernels read host memory at its host address and use warps of 32 lanes
+// the kernels read host memory at its host address and run on warps of 32 or 64 lanes
 // tests/test-moe-cache-ops.cpp has a reference of the ops on the host
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_MUSA)
 #define GGML_CUDA_INTERNAL_CACHE_OPS
 
 #define CUDA_CACHE_BLOCK_SIZE 256
@@ -191,22 +191,28 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
             }
         }
     }
-    const unsigned int m = __ballot_sync(0xffffffff, empty);
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    const ggml_cuda_thread_mask_t m = ggml_cuda_ballot(empty);
     if (m != 0) {
-        return __shfl_sync(0xffffffff, s, __ffs(m) - 1, WARP_SIZE);
+#if defined(GGML_USE_HIP)
+        const int first = __ffsll((unsigned long long) m) - 1;
+#else
+        const int first = __ffs(m) - 1;
+#endif
+        return ggml_cuda_shfl(s, first, warp_size);
     }
     // the max score, the lower class on ties
     int src = lane;
 #pragma unroll
-    for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
-        const int64_t score_o = __shfl_xor_sync(0xffffffff, score, offset, WARP_SIZE);
-        const int     src_o   = __shfl_xor_sync(0xffffffff, src,   offset, WARP_SIZE);
+    for (int offset = warp_size/2; offset > 0; offset >>= 1) {
+        const int64_t score_o = ggml_cuda_shfl_xor((long long) score, offset, warp_size);
+        const int     src_o   = ggml_cuda_shfl_xor(src,               offset, warp_size);
         if (score_o > score || (score_o == score && src_o < src)) {
             score = score_o;
             src   = src_o;
         }
     }
-    s = __shfl_sync(0xffffffff, s, src, WARP_SIZE);
+    s = ggml_cuda_shfl(s, src, warp_size);
     return score < 0 ? -1 : s;
 }
 
@@ -231,10 +237,12 @@ static __global__ void cache_assign(
 
     int32_t * map = st.map + (int64_t) il*st.n_expert;
 
+#if !defined(GGML_USE_HIP)
     // the kernels between two layers evict the lists from the caches, load them in parallel before the serial updates
     for (int i = 32*threadIdx.x; i < 4*st.n_slots + 2*st.n_class; i += 32*blockDim.x) {
         asm volatile("prefetch.global.L1 [%0];" :: "l"(st.key_of + i));
     }
+#endif
 
     for (int e = threadIdx.x; e < st.n_expert; e += blockDim.x) {
         s_slot[e]  = -2;
@@ -301,7 +309,7 @@ static __global__ void cache_assign(
     }
     __syncthreads();
 
-    if (threadIdx.x < WARP_SIZE) {
+    if (threadIdx.x < ggml_cuda_get_physical_warp_size()) {
         const int lane = threadIdx.x;
         for (int i = 0; i < n_miss; ++i) {
             const int32_t k = s_miss[i];
@@ -321,7 +329,7 @@ static __global__ void cache_assign(
                 st.log[3 + 2*(n_uniq - n_miss + i) + 0] = e;
                 st.log[3 + 2*(n_uniq - n_miss + i) + 1] = v;
             }
-            __syncwarp();
+            ggml_cuda_syncwarp();
         }
     }
     __syncthreads();
@@ -483,7 +491,11 @@ static bool ggml_cuda_internal_cache_fill_supported(const ggml_tensor * op) {
         (void) cudaGetLastError();
         return false;
     }
+#if defined(GGML_USE_HIP) && defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR < 6
+    return attr.memoryType == hipMemoryTypeHost && attr.devicePointer == host;
+#else
     return attr.type == cudaMemoryTypeHost && attr.devicePointer == host;
+#endif
 }
 
 static bool cache_overlap(const ggml_tensor * a, const ggml_tensor * b) {
@@ -572,6 +584,11 @@ static bool cache_is_fill(const ggml_tensor * node) {
     return id != nullptr && strcmp(id, "ggml_internal_cache_fill") == 0;
 }
 
+static bool cache_is_view_or_noop(const ggml_tensor * t) {
+    return ggml_is_empty(t) || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE ||
+           t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE;
+}
+
 // true if the node takes the result of an open copy, also through views
 // a copy that takes it only passes the list on
 static bool cache_reads_fill(const ggml_cuda_internal_async & as, const ggml_tensor * node) {
@@ -579,7 +596,7 @@ static bool cache_reads_fill(const ggml_cuda_internal_async & as, const ggml_ten
         return false;
     }
     for (int j = 0; j < GGML_MAX_SRC; ++j) {
-        for (const ggml_tensor * src = node->src[j]; src != nullptr; src = ggml_cuda_is_view_or_noop(src) ? src->src[0] : nullptr) {
+        for (const ggml_tensor * src = node->src[j]; src != nullptr; src = cache_is_view_or_noop(src) ? src->src[0] : nullptr) {
             if (std::find(as.fills.begin(), as.fills.end(), src) != as.fills.end()) {
                 return true;
             }
@@ -587,7 +604,7 @@ static bool cache_reads_fill(const ggml_cuda_internal_async & as, const ggml_ten
     }
     return false;
 }
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_MUSA)
 
 ggml_cuda_internal_async::~ggml_cuda_internal_async() {
     if (event != nullptr) {
