@@ -759,6 +759,17 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             use_peer_access = true;
 #endif // defined(GGML_USE_NCCL)
 
+#if defined(GGML_USE_HIP)
+            // ROCm hipMemSetAccess returns hipErrorInvalidValue on a sub-range starting at a non-base
+            // offset whose size exceeds the preceding mapping alignment; setting access over the full
+            // mapped prefix [pool_addr, pool_size + reserve_size) avoids the failure.
+            const CUdeviceptr access_ptr  = pool_addr;
+            const size_t      access_size = pool_size + reserve_size;
+#else
+            const CUdeviceptr access_ptr  = start_ptr;
+            const size_t      access_size = reserve_size;
+#endif
+
             if (use_peer_access) {
                 // NCCL implicitly enables peer access (cudaDeviceEnablePeerAccess), and
                 // GGML_CUDA_P2P enables it explicitly. Unlike cudaMalloc buffers, VMM
@@ -788,14 +799,14 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
                     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
                     access_descs.push_back(access);
                 }
-                CU_CHECK(cuMemSetAccess(start_ptr, reserve_size, access_descs.data(), access_descs.size()));
+                CU_CHECK(cuMemSetAccess(access_ptr, access_size, access_descs.data(), access_descs.size()));
             } else {
                 // set access for non P2P
                 CUmemAccessDesc access = {};
                 access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
                 access.location.id = physical_device;
                 access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-                CU_CHECK(cuMemSetAccess(start_ptr, reserve_size, &access, 1));
+                CU_CHECK(cuMemSetAccess(access_ptr, access_size, &access, 1));
             }
 
             // add to the pool
