@@ -3911,6 +3911,7 @@ void common_speculative_draft(common_speculative * spec) {
     // a narrower block instead of paying for positions that are cut afterwards.
     std::vector<int32_t> n_max_saved(dparams.size());
     std::vector<uint8_t> was_drafting(dparams.size());
+    std::vector<int32_t> n_ad_vals;
     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
         auto & dp = dparams[seq_id];
         n_max_saved[seq_id] = dp.n_max;
@@ -3919,7 +3920,22 @@ void common_speculative_draft(common_speculative * spec) {
             const int32_t n_ad = spec->cost_aware
                 ? spec->cost.choose(seq_id, spec->n_ad_min, spec->n_max_cap)
                 : std::clamp((int32_t) std::lround(spec->acc_ema[seq_id] * 1.3f) + 1, spec->n_ad_min, spec->n_max_cap);
-            dp.n_max = dp.n_max > 0 ? std::min(dp.n_max, n_ad) : n_ad;
+            n_ad_vals.push_back(n_ad);
+        }
+    }
+    // When multiple sequences draft concurrently, unify their adaptive draft length so hybrid/recurrent
+    // models keep all slots in one uniform verify ubatch instead of splitting by ragged draft length.
+    if (spec->adaptive && !n_ad_vals.empty()) {
+        int32_t shared_n_ad = n_ad_vals[0];
+        if (n_ad_vals.size() > 1) {
+            std::sort(n_ad_vals.begin(), n_ad_vals.end());
+            shared_n_ad = n_ad_vals[(n_ad_vals.size() - 1) / 2];
+        }
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (dp.drafting) {
+                dp.n_max = dp.n_max > 0 ? std::min(dp.n_max, shared_n_ad) : shared_n_ad;
+            }
         }
     }
 
