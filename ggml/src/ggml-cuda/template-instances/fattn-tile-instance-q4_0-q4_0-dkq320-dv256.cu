@@ -2,4 +2,4 @@
 
 #include "../fattn-tile.cuh"
 
-DECL_FATTN_TILE_CASE(128, 128);
+DECL_FATTN_TILE_CASE(320, 256, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
