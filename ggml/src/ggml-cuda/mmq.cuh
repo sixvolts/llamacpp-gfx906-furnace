@@ -1559,16 +1559,19 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 
     // Stream-K adds scheduling and fixup overhead when regular tiling already provides enough parallel work.
     const int ntiles_dst = args.ntj * nti * ntzw;
-    const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
-    const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
+    const int64_t tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
+    const int64_t tiles_efficiency_percent = int64_t(100) * ntiles_dst / (nsm*tiles_nwaves);
     const int stream_k_blocks = GGML_CUDA_CC_IS_GCN(cc) ? nsm * config.occupancy : nsm;
+    // Empty tiles in the per-column layout can cause poor load balancing with Stream-K.
+    const bool tiles_by_col = args.ids_dst && ggml_cuda_mm_ids_tiles_by_col(args.nchannels_x, args.ncols_dst, J);
 
     const int k_chunks = (args.ncols_x + config.K_vram - 1) / config.K_vram;
     // Use tiling when Stream-K is unlikely to improve performance:
-    // With at least 2 full waves of tiles, tiling already saturates the device and Stream-K only adds overhead.
+    // Prefer tiling after one full wave for per-column tiles and two waves for other layouts.
     // With few K chunks per tile, the extra parallelism of Stream-K is not needed.
     const bool force_tiling = GGML_CUDA_CC_IS_GCN(cc) &&
-        (tiles_efficiency_percent >= 90 || ntiles_dst >= 2*stream_k_blocks ||
+        ((tiles_by_col && ntiles_dst >= stream_k_blocks) ||
+         tiles_efficiency_percent >= 90 || ntiles_dst >= 2*stream_k_blocks ||
          k_chunks <= config.occupancy * tiles_nwaves);
 
     if (force_tiling) {
