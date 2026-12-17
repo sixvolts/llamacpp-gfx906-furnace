@@ -5454,6 +5454,30 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         }
     }
 
+    // w_scale_out*sigmoid(weights*w_scale_in + w_base) + w_bias_out as the hc_pre weights (dsv4)
+    std::initializer_list<enum ggml_op> hc_pre_weights_ops = { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_PRE };
+
+    if (is_equal(hc_pre_weights_ops, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 4 })) {
+        const ggml_tensor * mul       = cgraph->nodes[node_idx];
+        const ggml_tensor * add       = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * sigmoid   = cgraph->nodes[node_idx + 2];
+        const ggml_tensor * scale_out = cgraph->nodes[node_idx + 3];
+        const ggml_tensor * pre       = cgraph->nodes[node_idx + 4];
+        const bool          gated     = ggml_get_op_params_i32(pre, 1) != 0;
+
+        if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 1, 3}}) &&
+            ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
+            !gated && pre->type == GGML_TYPE_F32 &&
+            mul->src[0]->type == GGML_TYPE_F32 && mul->src[1]->type == GGML_TYPE_F32 &&
+            add->src[1]->type == GGML_TYPE_F32 && scale_out->type == GGML_TYPE_F32 &&
+            ggml_is_scalar(mul->src[1]) && ggml_is_vector(add->src[1]) && ggml_is_contiguous(add->src[1]) &&
+            add->src[1]->ne[0] == mul->src[0]->ne[0] && ggml_are_same_shape(mul->src[0], scale_out)) {
+            int out_nodes[] = { node_idx + 4 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+        }
+        return false;
+    }
+
     // scale_out*sigmoid(scale_in*post) as the hc_post weights (qwen4exp hc_combine)
     std::initializer_list<enum ggml_op> hc_post_gate_ops = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
 
@@ -8909,6 +8933,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU })) {
         ggml_cuda_op_relu_sqr(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
+    }
+
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_PRE }, { GGML_UNARY_OP_SIGMOID })) {
+        ggml_cuda_op_dsv4_hc_pre(*cuda_ctx, cgraph->nodes[i + 4], cgraph->nodes[i + 3]);
+        return 4;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
