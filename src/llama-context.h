@@ -313,6 +313,12 @@ private:
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
 
+    // ctx_parent if the scheduler can allocate its graphs in the compute buffers of the parent, see ggml_backend_sched_new_child
+    llama_context * sched_shared_parent() const;
+
+    // wait until the parent and the other children, which share the compute buffers, are done with them
+    void sched_sync_family();
+
     // see llama_context::sched_restore_worst_case() in llama-context.cpp
     void sched_restore_worst_case();
 
@@ -405,6 +411,15 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+
+    // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
+    llama_context * ctx_parent = nullptr;
+
+    // the scheduler is a child of the scheduler of ctx_parent and allocates its graphs in the compute buffers of the parent
+    bool sched_child = false;
+
+    // the contexts whose scheduler is a child of the scheduler of this context
+    std::vector<llama_context *> ctx_children;
 
     sched_params sched_params_cur;
 
