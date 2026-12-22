@@ -885,6 +885,7 @@ struct llm_graph_params {
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
+    ggml_tensor * mtp_sign_table = nullptr; // MTP 1-bit sign shortlist table (read)
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -982,6 +983,7 @@ struct llm_graph_params {
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
+            mtp_sign_table == other.mtp_sign_table &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1161,6 +1163,7 @@ struct llm_graph_context {
     ggml_tensor * layer_inp_src;
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
+    ggml_tensor * mtp_sign_table;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1591,6 +1594,10 @@ struct llm_graph_context {
     //
 
     void build_sampling() const;
+
+    // MTP 1-bit sign-shortlist + exact Stage-2 rerank fast path for pure top-k draft samplers
+    int32_t mtp_shortlist_top_k() const;
+    void    build_sampling_mtp_shortlist(int32_t k_top) const;
 
     // write enabled layer inputs into layer_inp_dev at their batch rows
     void build_layer_inp_dev() const;

@@ -10499,6 +10499,14 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             if (op->src[i]->buffer->buft->device != dev) {
                 return false;
             }
+            const bool ok_mtp  = op->op == GGML_OP_CUSTOM && i == 0 &&
+                                 ggml_n_dims(op->src[0]) == 2 &&
+                                 op->src[0]->view_src == nullptr &&
+                                 ggml_cuda_repack_tensor_supported(op->src[0]) &&
+                                 ggml_cuda_internal_op_supports_repack_src0(op);
+            if (ok_mtp) {
+                continue;
+            }
             const bool ok_mm   = op->op == GGML_OP_MUL_MAT    && i == 0 &&
                                  ggml_n_dims(op->src[0]) == 2;
             const bool ok_mmid = op->op == GGML_OP_MUL_MAT_ID && i == 0 &&

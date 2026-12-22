@@ -623,6 +623,8 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
+        mtp_sign_table_init();
+
         sched_reserve();
 
         if (!cparams.flash_attn) {
@@ -1772,6 +1774,117 @@ bool llama_context::h_nextn_dev_alloc() {
             ggml_backend_buffer_name(buf_h_nextn_dev.get()), ggml_backend_buffer_get_size(buf_h_nextn_dev.get())/1024.0/1024.0);
 
     return true;
+}
+
+void llama_context::mtp_sign_table_init() {
+    mtp_sign_table = nullptr;
+    buf_mtp_sign.reset();
+    ctx_mtp_sign.reset();
+
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || model.no_alloc()) {
+        return;
+    }
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || model.output_s != nullptr || model.d2t != nullptr) {
+        return;
+    }
+    if (cparams.embeddings) {
+        return;
+    }
+
+    const char * env_disable = std::getenv("LLAMA_MTP_SIGN_SHORTLIST");
+    if (env_disable != nullptr && std::strcmp(env_disable, "0") == 0) {
+        return;
+    }
+
+    ggml_tensor * w_out = model.output;
+    if (w_out == nullptr || w_out->data == nullptr || w_out->buffer == nullptr ||
+        w_out->view_src != nullptr || !ggml_is_contiguous(w_out) || ggml_n_dims(w_out) != 2) {
+        return;
+    }
+    if (w_out->type != GGML_TYPE_Q6_K && w_out->type != GGML_TYPE_Q8_0) {
+        return;
+    }
+    const int64_t K = w_out->ne[0];
+    const int64_t V = w_out->ne[1];
+    if (K < 32 || K > 65504 || (K % 32 != 0) || (w_out->type == GGML_TYPE_Q6_K && (K % 256 != 0)) || V < 32768) {
+        return;
+    }
+
+    ggml_backend_dev_t dev = model.dev_output();
+    ggml_backend_t backend = dev ? backend_from_dev(dev) : nullptr;
+    if (backend == nullptr) {
+        return;
+    }
+    ggml_backend_buffer_type_t w_buft = ggml_backend_buffer_get_type(w_out->buffer);
+    if (!ggml_backend_dev_supports_buft(dev, w_buft) || ggml_backend_buft_get_device(w_buft) != dev) {
+        return;
+    }
+
+    const int64_t n_waves = (V + 255) / 256;
+    const int64_t V_pad   = n_waves * 256;
+    const int64_t n_words = K / 32;
+
+    const size_t tmp_mem = ggml_tensor_overhead() * 4 + ggml_graph_overhead();
+    ggml_init_params tmp_params = {
+        /*.mem_size   =*/ tmp_mem,
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr tmp_ctx(ggml_init(tmp_params));
+    if (!tmp_ctx) {
+        return;
+    }
+    ggml_tensor * build_args[1] = { w_out };
+    ggml_tensor * build_op = ggml_custom_4d(
+        tmp_ctx.get(), GGML_TYPE_I32, V_pad, n_words + 1, 1, 1,
+        build_args, 1, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_build"));
+    if (!ggml_backend_dev_supports_op(dev, build_op)) {
+        return;
+    }
+
+    ggml_init_params tbl_params = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 2,
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ctx_mtp_sign.reset(ggml_init(tbl_params));
+    mtp_sign_table = ggml_new_tensor_2d(ctx_mtp_sign.get(), GGML_TYPE_I32, V_pad, n_words + 1);
+    ggml_set_name(mtp_sign_table, "mtp_sign_table");
+
+    buf_mtp_sign.reset(ggml_backend_alloc_ctx_tensors_from_buft(
+        ctx_mtp_sign.get(), ggml_backend_dev_buffer_type(dev)));
+    if (!buf_mtp_sign) {
+        LLAMA_LOG_WARN("%s: cannot allocate MTP sign shortlist table (%.1f MiB), falling back to full LM head\n",
+                __func__, (double) ggml_nbytes(mtp_sign_table) / (1024.0 * 1024.0));
+        mtp_sign_table = nullptr;
+        ctx_mtp_sign.reset();
+        return;
+    }
+
+    build_op->data   = mtp_sign_table->data;
+    build_op->buffer = mtp_sign_table->buffer;
+    ggml_cgraph * gf = ggml_new_graph(tmp_ctx.get());
+    ggml_build_forward_expand(gf, build_op);
+
+    const int64_t t0 = ggml_time_us();
+    const ggml_status st = ggml_backend_graph_compute(backend, gf);
+    ggml_backend_synchronize(backend);
+    const int64_t t1 = ggml_time_us();
+
+    if (st != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_WARN("%s: failed to build MTP sign shortlist table (status=%d), falling back to full LM head\n",
+                __func__, (int) st);
+        mtp_sign_table = nullptr;
+        buf_mtp_sign.reset();
+        ctx_mtp_sign.reset();
+        return;
+    }
+
+    LLAMA_LOG_INFO("%s: built MTP 1-bit sign shortlist table [%" PRId64 ", %" PRId64 "] (%.1f MiB) on %s in %.2f ms\n",
+            __func__, V_pad, n_words + 1,
+            (double) ggml_nbytes(mtp_sign_table) / (1024.0 * 1024.0),
+            ggml_backend_dev_name(dev),
+            (double) (t1 - t0) / 1000.0);
 }
 
 bool llama_context::set_embeddings_nextn_dev(bool value) {
@@ -3331,6 +3444,7 @@ llm_graph_params llama_context::graph_params(
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+        /*.mtp_sign_table =*/ mtp_sign_table,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),

@@ -1781,6 +1781,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     layer_inp_src    (params.layer_inp_src),
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
+    mtp_sign_table   (params.mtp_sign_table),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
@@ -4634,10 +4635,149 @@ void llm_graph_context::build_pooling(
     ggml_build_forward_expand(gf, cur);
 }
 
+int32_t llm_graph_context::mtp_shortlist_top_k() const {
+    if (mtp_sign_table == nullptr || cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP ||
+        cparams.embeddings || samplers.empty() || res->t_logits == nullptr) {
+        return 0;
+    }
+    if (res->t_logits->op != GGML_OP_MUL_MAT || res->t_logits->src[0] != model.output) {
+        return 0;
+    }
+    if (model.output->view_src != nullptr || !ggml_is_contiguous(model.output) || ggml_n_dims(model.output) != 2) {
+        return 0;
+    }
+    ggml_tensor * x = res->t_logits->src[1];
+    if (x == nullptr || x->type != GGML_TYPE_F32 || ggml_n_dims(x) > 2 || x->ne[0] != model.output->ne[0]) {
+        return 0;
+    }
+
+    int32_t k_common = 0;
+    for (const auto & [seq_id, sampler] : samplers) {
+        const int32_t k = llama_sampler_get_pure_top_k(sampler);
+        if (k <= 0 || k > 64) {
+            return 0;
+        }
+        if (k_common == 0) {
+            k_common = k;
+        } else if (k_common != k) {
+            return 0;
+        }
+        (void) seq_id;
+    }
+
+    uint32_t n_rows = 0;
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (!ubatch.output[i]) {
+            continue;
+        }
+        if (ubatch.n_seq_id[i] != 1 || samplers.find(ubatch.seq_id[i][0]) == samplers.end()) {
+            return 0;
+        }
+        n_rows++;
+    }
+    if (n_rows > 0 && x->ne[1] != (int64_t) n_rows) {
+        return 0;
+    }
+    return k_common;
+}
+
+void llm_graph_context::build_sampling_mtp_shortlist(int32_t k_top) const {
+    auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
+    res->add_input(std::move(inp_sampling));
+
+    uint32_t n_rows = 0;
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.output[i]) {
+            n_rows++;
+        }
+    }
+
+    res->t_sampled.resize(n_rows, nullptr);
+    res->t_sampled_probs.resize(n_rows, nullptr);
+    res->t_sampled_logits.resize(n_rows, nullptr);
+    res->t_candidates.resize(n_rows, nullptr);
+
+    ggml_tensor * w = res->t_logits->src[0];
+    ggml_tensor * x = res->t_logits->src[1];
+
+    if (n_rows == 0) {
+        if (res->t_h_nextn != nullptr) {
+            ggml_build_forward_expand(gf, res->t_h_nextn);
+        }
+        if (x != nullptr) {
+            ggml_build_forward_expand(gf, x);
+        }
+        return;
+    }
+
+    if (!ggml_is_contiguous(x)) {
+        x = ggml_cont_2d(ctx0, x, x->ne[0], x->ne[1]);
+    }
+
+    int32_t k_per_wave = 2;
+    if (const char * env_k = std::getenv("LLAMA_MTP_SHORTLIST_K")) {
+        const int v = std::atoi(env_k);
+        if (v == 1 || v == 2) {
+            k_per_wave = v;
+        }
+    }
+
+    const int64_t V       = w->ne[1];
+    const int64_t n_waves = (V + 255) / 256;
+    const int64_t M       = n_waves * k_per_wave;
+
+    ggml_tensor * s1_args[2] = { mtp_sign_table, x };
+    ggml_tensor * shortlist_ids = ggml_custom_4d(
+        ctx0, GGML_TYPE_I32, M, n_rows, 1, 1,
+        s1_args, 2, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_shortlist"));
+    shortlist_ids->op_params[GGML_INTERNAL_OP_PARAMS + 0] = (int32_t) V;
+    shortlist_ids->op_params[GGML_INTERNAL_OP_PARAMS + 1] = k_per_wave;
+    ggml_set_name(shortlist_ids, "mtp_shortlist_ids");
+
+    ggml_tensor * s2_args[3] = { w, x, shortlist_ids };
+    ggml_tensor * shortlist_logits = ggml_custom_4d(
+        ctx0, GGML_TYPE_F32, M, n_rows, 1, 1,
+        s2_args, 3, nullptr, 1, const_cast<char *>("ggml_internal_mtp_gather_gemv"));
+    ggml_set_name(shortlist_logits, "mtp_shortlist_logits");
+
+    ggml_tensor * s3_args[2] = { shortlist_logits, shortlist_ids };
+    ggml_tensor * packed_topk = ggml_custom_4d(
+        ctx0, GGML_TYPE_F32, 2 * k_top, n_rows, 1, 1,
+        s3_args, 2, nullptr, 1, const_cast<char *>("ggml_internal_mtp_shortlist_topk"));
+    packed_topk->op_params[GGML_INTERNAL_OP_PARAMS + 0] = k_top;
+    ggml_set_name(packed_topk, "mtp_packed_topk");
+
+    ggml_tensor * s4_args[1] = { packed_topk };
+    ggml_tensor * ids_topk = ggml_custom_4d(
+        ctx0, GGML_TYPE_I32, k_top, n_rows, 1, 1,
+        s4_args, 1, nullptr, 1, const_cast<char *>("ggml_internal_mtp_unpack_topk_ids"));
+    ggml_set_name(ids_topk, "mtp_ids_topk");
+
+    for (uint32_t row = 0; row < n_rows; ++row) {
+        ggml_tensor * lrow = ggml_view_1d(ctx0, packed_topk, k_top, (size_t) row * packed_topk->nb[1]);
+        ggml_tensor * crow = ggml_view_1d(ctx0, ids_topk,    k_top, (size_t) row * ids_topk->nb[1]);
+        ggml_format_name(lrow, "mtp_top_k_logits_%u", row);
+        ggml_format_name(crow, "mtp_top_k_ids_%u", row);
+
+        res->t_sampled_logits[row] = lrow;
+        res->t_candidates[row]     = crow;
+        res->t_sampling_all.push_back(lrow);
+        res->t_sampling_all.push_back(crow);
+
+        ggml_build_forward_expand(gf, lrow);
+        ggml_build_forward_expand(gf, crow);
+    }
+}
+
 void llm_graph_context::build_logits() const {
     // a pooled embeddings context outputs one vector per sequence, so its graph skips the LM head
     if (cparams.embeddings && pooling_type != LLAMA_POOLING_TYPE_NONE) {
         res->t_logits = nullptr;
+    }
+
+    // MTP sign-shortlist replaces both the full LM head and backend top-k inside build_sampling()
+    if (mtp_shortlist_top_k() > 0) {
+        return;
     }
 
     // the models declare t_logits without expanding it, so the LM head is computed only when it is expanded here
@@ -4697,6 +4837,13 @@ void llm_graph_context::build_h_nextn_dev() const {
 
 void llm_graph_context::build_sampling() const {
     if (samplers.empty() || !res->t_logits) {
+        return;
+    }
+
+    const int32_t k_shortlist = mtp_shortlist_top_k();
+    if (k_shortlist > 0) {
+        build_sampling_mtp_shortlist(k_shortlist);
+        res->t_logits = nullptr;
         return;
     }
 
