@@ -3313,6 +3313,15 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
     const ggml_tensor * input = up->src[1];
     const ggml_tensor * weight = up->src[0];
     const ggml_tensor * shared_weight = shared_up->src[0];
+    // mmvq reads canonical ggml blocks: reject if either routed or shared weights are GCN-repacked
+    // (e.g. Q4_0 / IQ4_NL / IQ4_XS / IQ3_S repack 2D shared experts while leaving 3D routed experts raw)
+    if (!gate->src[0]->buffer || !shared_weight->buffer || !shared_gate->src[0]->buffer ||
+            ggml_backend_buft_is_cuda_repack(weight->buffer->buft) ||
+            ggml_backend_buft_is_cuda_repack(gate->src[0]->buffer->buft) ||
+            ggml_backend_buft_is_cuda_repack(shared_weight->buffer->buft) ||
+            ggml_backend_buft_is_cuda_repack(shared_gate->src[0]->buffer->buft)) {
+        return false;
+    }
     if (input->op != GGML_OP_RESHAPE || input->src[0] != shared_up->src[1] ||
             input->ne[1] != 1 || input->ne[3] != 1 || !ggml_is_contiguous(input) ||
             !ggml_is_contiguous(shared_up->src[1]) || !ggml_is_matrix(shared_up->src[1]) ||
@@ -3378,6 +3387,11 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
     const ggml_tensor * y    = up->src[1];
 
     if ((up->op != GGML_OP_MUL_MAT && up->op != GGML_OP_MUL_MAT_ID) || !ggml_cuda_mmq_fusion_supported(x_up->type) || y->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    if ((x_up->buffer && ggml_backend_buft_is_cuda_repack(x_up->buffer->buft)) ||
+            (gate->src[0]->buffer && ggml_backend_buft_is_cuda_repack(gate->src[0]->buffer->buft))) {
         return false;
     }
 
