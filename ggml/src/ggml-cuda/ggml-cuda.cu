@@ -84,6 +84,7 @@
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
+#include "ggml-cuda/dflash2-conv.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -3595,6 +3596,33 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         // The custom vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
         ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
+        return;
+    }
+    // On RDNA GPUs without fast BF16 hardware (RDNA1/RDNA2), rocBLAS falls back to
+    // emulated BF16 for N=9..32; chunking MMVF in <=8-column slices avoids that
+    // path while preserving full FP32 accumulation.
+    static const bool no_bf16_mmvf_chunk = getenv("GGML_CUDA_NO_BF16_MMVF_CHUNK") != nullptr;
+    if (!no_bf16_mmvf_chunk && src0->type == GGML_TYPE_BF16 &&
+            GGML_CUDA_CC_IS_RDNA(cc) && !fast_bf16_hardware_available(cc) &&
+            ne11 > MMVF_MAX_BATCH_SIZE && ne11 <= 32 &&
+            ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+            src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+            ggml_cuda_should_use_mmvf(src0, cc, warp_size, MMVF_MAX_BATCH_SIZE)) {
+        for (int64_t c0 = 0; c0 < ne11; c0 += MMVF_MAX_BATCH_SIZE) {
+            const int64_t nc = std::min<int64_t>(MMVF_MAX_BATCH_SIZE, ne11 - c0);
+            ggml_tensor src1_s = *src1;
+            src1_s.data  = (char *) src1->data + c0 * src1->nb[1];
+            src1_s.ne[1] = nc;
+            src1_s.nb[2] = src1_s.nb[1] * nc;
+            src1_s.nb[3] = src1_s.nb[2];
+            ggml_tensor dst_s = *dst;
+            dst_s.data  = (char *) dst->data + c0 * dst->nb[1];
+            dst_s.ne[1] = nc;
+            dst_s.nb[2] = dst_s.nb[1] * nc;
+            dst_s.nb[3] = dst_s.nb[2];
+            ggml_cuda_mul_mat_vec_f(ctx, src0, &src1_s, nullptr, &dst_s);
+        }
         return;
     }
     // A transposed vector can still use MMVF (i.e. ne01 == 1)
@@ -7274,6 +7302,175 @@ static bool ggml_cuda_match_moe_scale_gather(const ggml_cgraph * cgraph, const i
     return true;
 }
 
+struct ggml_cuda_dflash2_conv_match {
+    const ggml_tensor * hidden     = nullptr;
+    const ggml_tensor * dynamic    = nullptr;
+    const ggml_tensor * base       = nullptr;
+    ggml_tensor       * dst        = nullptr;
+    int64_t             block_size = 0;
+    int64_t             group_size = 0;
+    int                 side       = 0;
+};
+
+static bool ggml_cuda_dflash2_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(a->data);
+    const uintptr_t a1 = a0 + ggml_nbytes(a);
+    const uintptr_t b0 = reinterpret_cast<uintptr_t>(b->data);
+    const uintptr_t b1 = b0 + ggml_nbytes(b);
+    return a0 < b1 && b0 < a1;
+}
+
+// Match the 20-node kernel_size=2 subgraph emitted by llama_model_dflash::build_dflash2_conv
+// starting at coeff_all = ggml_cont(coeffs_side) and ending at result = ggml_add(term0, term1).
+static bool ggml_cuda_match_dflash2_conv(const ggml_cgraph * cgraph, const int i, ggml_cuda_dflash2_conv_match & m) {
+    static const bool off = getenv("GGML_CUDA_NO_DFLASH2_CONV_FUSION") != nullptr;
+    if (off || ggml_cuda_fusion_disabled() || i + 19 >= cgraph->n_nodes) {
+        return false;
+    }
+    ggml_tensor * const * n = cgraph->nodes + i;
+    if (n[0]->op  != GGML_OP_CONT    || n[1]->op  != GGML_OP_RESHAPE || n[2]->op  != GGML_OP_REPEAT ||
+        n[3]->op  != GGML_OP_VIEW    || n[4]->op  != GGML_OP_RESHAPE || n[5]->op  != GGML_OP_ADD    ||
+        n[6]->op  != GGML_OP_VIEW    || n[7]->op  != GGML_OP_CONT    || n[8]->op  != GGML_OP_RESHAPE||
+        n[9]->op  != GGML_OP_RESHAPE || n[10]->op != GGML_OP_RESHAPE || n[11]->op != GGML_OP_MUL    ||
+        n[12]->op != GGML_OP_VIEW    || n[13]->op != GGML_OP_CONT    || n[14]->op != GGML_OP_RESHAPE||
+        n[15]->op != GGML_OP_VIEW    || n[16]->op != GGML_OP_PAD     || n[17]->op != GGML_OP_RESHAPE||
+        n[18]->op != GGML_OP_MUL     || n[19]->op != GGML_OP_ADD) {
+        return false;
+    }
+
+    const ggml_tensor * coeffs_side = n[0]->src[0];
+    if (!coeffs_side || coeffs_side->op != GGML_OP_VIEW || !coeffs_side->src[0]) {
+        return false;
+    }
+    const ggml_tensor * coeffs = coeffs_side->src[0];
+    if (coeffs->op != GGML_OP_RESHAPE || !coeffs->src[0]) {
+        return false;
+    }
+    const ggml_tensor * dynamic = coeffs->src[0];
+    const ggml_tensor * base    = n[3]->src[0];
+    const ggml_tensor * hidden  = n[9]->src[0];
+    ggml_tensor *       dst     = n[19];
+    if (!dynamic || !base || !hidden) {
+        return false;
+    }
+
+    // Verify F32 contiguous inputs/output and kernel_size == 2 shapes
+    if (dynamic->type != GGML_TYPE_F32 || base->type != GGML_TYPE_F32 ||
+        hidden->type  != GGML_TYPE_F32 || dst->type  != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(dynamic) || !ggml_is_contiguous(base) ||
+        !ggml_is_contiguous(hidden)  || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+
+    const int64_t n_groups    = coeffs->ne[0];
+    const int64_t n_tokens    = coeffs->ne[3];
+    const int64_t group_size  = n[2]->ne[0];
+    const int64_t hidden_size = n_groups * group_size;
+    const int64_t block_size  = n[9]->ne[1];
+    const int64_t n_blocks    = n[9]->ne[2];
+    if (n_groups <= 0 || group_size <= 0 || block_size < 2 || n_blocks <= 0 ||
+        block_size * n_blocks != n_tokens ||
+        coeffs->ne[1] != 2 || coeffs->ne[2] != 2 ||
+        dynamic->ne[0] != 4 * n_groups || dynamic->ne[1] != n_tokens || dynamic->ne[2] != 1 || dynamic->ne[3] != 1 ||
+        base->ne[0] != hidden_size || base->ne[1] != 2 || base->ne[2] != 2 || base->ne[3] != 1 ||
+        hidden->ne[0] != hidden_size || hidden->ne[1] != n_tokens || hidden->ne[2] != 1 || hidden->ne[3] != 1 ||
+        dst->ne[0] != hidden_size || dst->ne[1] != n_tokens || dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+
+    // Check coeffs_side view geometry and deduce side in {0, 1} (using relative view_offs)
+    if (coeffs_side->type != GGML_TYPE_F32 || coeffs_side->nb[0] != sizeof(float) ||
+        coeffs_side->ne[0] != n_groups || coeffs_side->ne[1] != 2 || coeffs_side->ne[2] != n_tokens || coeffs_side->ne[3] != 1 ||
+        coeffs_side->nb[1] != coeffs->nb[1] || coeffs_side->nb[2] != coeffs->nb[3] ||
+        coeffs_side->view_offs < coeffs->view_offs) {
+        return false;
+    }
+    const size_t coeffs_rel_offs = coeffs_side->view_offs - coeffs->view_offs;
+    int side = -1;
+    if (coeffs_rel_offs == 0) {
+        side = 0;
+    } else if (coeffs_rel_offs == coeffs->nb[2]) {
+        side = 1;
+    } else {
+        return false;
+    }
+
+    // Verify internal dataflow wiring and F32 types on intermediates
+    for (int k = 0; k < 19; ++k) {
+        if (n[k]->type != GGML_TYPE_F32) {
+            return false;
+        }
+    }
+    if (n[1]->src[0] != n[0] || n[2]->src[0] != n[1] ||
+        n[1]->ne[0] != 1 || n[1]->ne[1] != n_groups || n[1]->ne[2] != 2 || n[1]->ne[3] != n_tokens ||
+        n[2]->ne[1] != n_groups || n[2]->ne[2] != 2 || n[2]->ne[3] != n_tokens) {
+        return false;
+    }
+    if (n[3]->nb[0] != sizeof(float) || n[3]->ne[0] != hidden_size * 2 ||
+        n[3]->view_offs < base->view_offs || (n[3]->view_offs - base->view_offs) != (size_t) side * base->nb[2] ||
+        n[4]->src[0] != n[3] || n[4]->ne[0] != group_size || n[4]->ne[1] != n_groups || n[4]->ne[2] != 2 || n[4]->ne[3] != 1 ||
+        n[5]->src[0] != n[2] || n[5]->src[1] != n[4]) {
+        return false;
+    }
+    if (n[6]->src[0] != n[5] || n[6]->nb[0] != sizeof(float) ||
+        n[6]->view_offs != n[5]->view_offs ||
+        n[6]->ne[0] != group_size || n[6]->ne[1] != n_groups || n[6]->ne[2] != 1 || n[6]->ne[3] != n_tokens ||
+        n[6]->nb[1] != n[5]->nb[1] || n[6]->nb[2] != n[5]->nb[2] || n[6]->nb[3] != n[5]->nb[3] ||
+        n[7]->src[0] != n[6] || n[8]->src[0] != n[7] ||
+        n[8]->ne[0] != hidden_size || n[8]->ne[1] != n_tokens) {
+        return false;
+    }
+    if (n[9]->ne[0] != hidden_size || n[9]->ne[3] != 1 ||
+        n[10]->src[0] != n[9] || n[10]->ne[0] != hidden_size || n[10]->ne[1] != n_tokens ||
+        n[11]->src[0] != n[8] || n[11]->src[1] != n[10]) {
+        return false;
+    }
+    if (n[12]->src[0] != n[5] || n[12]->nb[0] != sizeof(float) ||
+        n[12]->view_offs < n[5]->view_offs || (n[12]->view_offs - n[5]->view_offs) != n[5]->nb[2] ||
+        n[12]->ne[0] != group_size || n[12]->ne[1] != n_groups || n[12]->ne[2] != 1 || n[12]->ne[3] != n_tokens ||
+        n[12]->nb[1] != n[5]->nb[1] || n[12]->nb[2] != n[5]->nb[2] || n[12]->nb[3] != n[5]->nb[3] ||
+        n[13]->src[0] != n[12] || n[14]->src[0] != n[13] ||
+        n[14]->ne[0] != hidden_size || n[14]->ne[1] != n_tokens) {
+        return false;
+    }
+    if (n[15]->src[0] != n[9] || n[15]->nb[0] != sizeof(float) ||
+        n[15]->view_offs != n[9]->view_offs ||
+        n[15]->ne[0] != hidden_size || n[15]->ne[1] != block_size - 1 || n[15]->ne[2] != n_blocks || n[15]->ne[3] != 1 ||
+        n[15]->nb[1] != n[9]->nb[1] || n[15]->nb[2] != n[9]->nb[2] ||
+        n[16]->src[0] != n[15] ||
+        ggml_get_op_params_i32(n[16], 0) != 0 || ggml_get_op_params_i32(n[16], 1) != 0 ||
+        ggml_get_op_params_i32(n[16], 2) != 1 || ggml_get_op_params_i32(n[16], 3) != 0 ||
+        ggml_get_op_params_i32(n[16], 4) != 0 || ggml_get_op_params_i32(n[16], 5) != 0 ||
+        ggml_get_op_params_i32(n[16], 6) != 0 || ggml_get_op_params_i32(n[16], 7) != 0 ||
+        ggml_get_op_params_i32(n[16], 8) != 0 ||
+        n[17]->src[0] != n[16] || n[17]->ne[0] != hidden_size || n[17]->ne[1] != n_tokens ||
+        n[18]->src[0] != n[14] || n[18]->src[1] != n[17] ||
+        n[19]->src[0] != n[11] || n[19]->src[1] != n[18]) {
+        return false;
+    }
+
+    // Ensure no intermediate is a graph output or read outside this subgraph
+    if ((coeffs_side->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_cuda_tensor_use_count(cgraph, coeffs_side) != 1 ||
+        (coeffs->flags      & GGML_TENSOR_FLAG_OUTPUT) || ggml_cuda_tensor_use_count(cgraph, coeffs)      != 1) {
+        return false;
+    }
+    for (int k = 0; k < 19; ++k) {
+        const int expected_uses = (k == 5 || k == 9) ? 2 : 1;
+        if ((n[k]->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_cuda_tensor_use_count(cgraph, n[k]) != expected_uses) {
+            return false;
+        }
+    }
+
+    m.hidden     = hidden;
+    m.dynamic    = dynamic;
+    m.base       = base;
+    m.dst        = dst;
+    m.block_size = block_size;
+    m.group_size = group_size;
+    m.side       = side;
+    return true;
+}
+
 // CONT(strided F32 view) -> RMS_NORM -> MUL, the CONT read only by the norm, the norm taking the same vector-path
 // decision on the view as on the CONT. Structural except for the alignment, which is the same for every batch size.
 static bool ggml_cuda_match_cont_rms_norm_mul(const ggml_cgraph * cgraph, const int i) {
@@ -8867,6 +9064,20 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 1;
     }
 
+    // Fused DFlash2 causal grouped depthwise conv (kernel_size=2, 20 nodes -> 1 launch)
+    {
+        ggml_cuda_dflash2_conv_match df2_conv;
+        if (no_concurrent && ggml_cuda_match_dflash2_conv(cgraph, i, df2_conv) &&
+                df2_conv.hidden->data && df2_conv.dynamic->data && df2_conv.base->data && df2_conv.dst->data &&
+                !ggml_cuda_dflash2_ranges_overlap(df2_conv.hidden,  df2_conv.dst) &&
+                !ggml_cuda_dflash2_ranges_overlap(df2_conv.dynamic, df2_conv.dst) &&
+                !ggml_cuda_dflash2_ranges_overlap(df2_conv.base,    df2_conv.dst)) {
+            ggml_cuda_op_dflash2_conv(*cuda_ctx, df2_conv.hidden, df2_conv.dynamic, df2_conv.base,
+                df2_conv.dst, df2_conv.block_size, df2_conv.group_size, df2_conv.side);
+            return 19;
+        }
+    }
+
     // CONT of a strided view read only by RMS_NORM+MUL: the norm reads the view (see ggml_cuda_match_cont_rms_norm_mul)
     if (ggml_cuda_match_cont_rms_norm_mul(cgraph, i)) {
         ggml_tensor * rms = cgraph->nodes[i + 1];
@@ -9858,6 +10069,18 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 ggml_tensor * cat = cgraph->nodes[i]->src[0];
                 params->add_alloc_dep(params->user_data, cat->src[0], cgraph->nodes[i]);
                 params->add_alloc_dep(params->user_data, cat->src[1], cgraph->nodes[i]);
+            }
+
+            // keep DFlash2 conv inputs alive until the fused conv output is written
+            {
+                ggml_cuda_dflash2_conv_match df2_conv;
+                if (ggml_cuda_match_dflash2_conv(cgraph, i, df2_conv)) {
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(df2_conv.hidden),  df2_conv.dst);
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(df2_conv.dynamic), df2_conv.dst);
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(df2_conv.base),    df2_conv.dst);
+                    i += 19;
+                    continue;
+                }
             }
 
             // keep the view an elided CONT reads alive until the RMS_NORM+MUL output is written

@@ -4873,7 +4873,7 @@ static bool q8_lds_rows_dispatch(const q8_multi_args & args, const uint32_t rows
 // and dots them against every column; per (row, column) the lane sums run in the same
 // order as the ne11 == 1 kernels, so each column matches a single-column launch exactly.
 template <ggml_type type, int NC>
-static __global__ void __launch_bounds__(256) mul_mat_vec_kq_repacked_nc(
+static __global__ void __launch_bounds__(256, (type == GGML_TYPE_Q4_K && NC >= 5 && NC <= 7) ? 4 : 1) mul_mat_vec_kq_repacked_nc(
         const uint8_t * __restrict__ wbase, const block_q8_1 * __restrict__ xq,
         float * __restrict__ y, const uint32_t ne0, const uint32_t ne1, const uint32_t x_stride) {
 #if defined(GGML_USE_HIP) && defined(GCN)
@@ -4882,6 +4882,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_kq_repacked_nc(
                   "unsupported type");
     constexpr bool NIB  = type == GGML_TYPE_Q4_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ3_S;
     constexpr int  MODE = type == GGML_TYPE_Q4_0 ? REPACK_NIB_Q4_0 : type == GGML_TYPE_IQ3_S ? REPACK_NIB_IQ3S : REPACK_NIB_IQ4NL;
+    constexpr bool Q4K_COMPACT = (type == GGML_TYPE_Q4_K && NC >= 5 && NC <= 7);
     constexpr int ROWS = 2;
     const int wave = threadIdx.x >> 6;
     const int lane = threadIdx.x & 63;
@@ -4912,6 +4913,60 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_kq_repacked_nc(
     }
 
     for (uint32_t sb = lane; sb < n_sub; sb += 64) {
+        if constexpr (Q4K_COMPACT) {
+            // Keep packed 4-bit nibbles (8 VGPRs vs 16) and process lo/hi halves separately
+            // so NC=5..7 fit in <=64 VGPRs (4 waves/SIMD, zero spills) on gfx906.
+            uint32_t qraw[ROWS][4];
+            float s0[ROWS], s1[ROWS];
+#pragma unroll
+            for (int r = 0; r < ROWS; r++) {
+                const uint32_t row = (uint32_t) min(row0 + r, (int) ne1 - 1);
+                const size_t   idx = (size_t) row * nsp + sb;
+                const uint4    q   = nib[idx];
+                qraw[r][0] = q.x; qraw[r][1] = q.y; qraw[r][2] = q.z; qraw[r][3] = q.w;
+                const uint16_t sm = smp[idx];
+                const uint32_t dd = reinterpret_cast<const uint32_t *>(pdd)[(size_t) row * n_super + (sb >> 3)];
+                const uint16_t d_bits    = (uint16_t)(dd & 0xFFFF);
+                const uint16_t dmin_bits = (uint16_t)(dd >> 16);
+                s0[r] = __half2float(*reinterpret_cast<const __half *>(&d_bits))    * (float)(sm & 0xFFu);
+                s1[r] = __half2float(*reinterpret_cast<const __half *>(&dmin_bits)) * (float)(sm >> 8);
+            }
+            for (int c = 0; c < NC; c++) {
+                const block_q8_1 * xb = xq + (size_t) c * x_stride + sb;
+                const float dx = __low2float(xb->ds);
+                const float sx = __high2float(xb->ds);
+                const int * xq32 = reinterpret_cast<const int *>(xb->qs);
+                int idot[ROWS] = { 0, 0 };
+                {
+                    const int x0 = xq32[0], x1 = xq32[1], x2 = xq32[2], x3 = xq32[3];
+#pragma unroll
+                    for (int r = 0; r < ROWS; r++) {
+                        idot[r] = ggml_cuda_dp4a((int)(qraw[r][0] & 0x0F0F0F0Fu), x0, idot[r]);
+                        idot[r] = ggml_cuda_dp4a((int)(qraw[r][1] & 0x0F0F0F0Fu), x1, idot[r]);
+                        idot[r] = ggml_cuda_dp4a((int)(qraw[r][2] & 0x0F0F0F0Fu), x2, idot[r]);
+                        idot[r] = ggml_cuda_dp4a((int)(qraw[r][3] & 0x0F0F0F0Fu), x3, idot[r]);
+                    }
+                }
+                {
+                    const int x4 = xq32[4], x5 = xq32[5], x6 = xq32[6], x7 = xq32[7];
+#pragma unroll
+                    for (int r = 0; r < ROWS; r++) {
+                        idot[r] = ggml_cuda_dp4a((int)((qraw[r][0] >> 4) & 0x0F0F0F0Fu), x4, idot[r]);
+                        idot[r] = ggml_cuda_dp4a((int)((qraw[r][1] >> 4) & 0x0F0F0F0Fu), x5, idot[r]);
+                        idot[r] = ggml_cuda_dp4a((int)((qraw[r][2] >> 4) & 0x0F0F0F0Fu), x6, idot[r]);
+                        idot[r] = ggml_cuda_dp4a((int)((qraw[r][3] >> 4) & 0x0F0F0F0Fu), x7, idot[r]);
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < ROWS; r++) {
+                    acc[r][c] += s0[r] * dx * (float) idot[r] - s1[r] * sx;
+                }
+                if constexpr (NC >= 6) {
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+            }
+            continue;
+        }
         int   wl[ROWS][4], wh[ROWS][4];
         float s0[ROWS], s1[ROWS];
 #pragma unroll
@@ -5210,10 +5265,11 @@ static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
         }
         return;
     }
-    // dense K-quants, 2..16 columns: weight-once matvec instead of the 64-wide MMQ tile
+    // dense K-quants, 2..16 columns (2..12 for Q4_K, where 13..16 is faster on the 64-wide MMQ tile)
     static const bool no_kq_nc = getenv("GGML_CUDA_NO_KQ_NC") != nullptr;
     const ggml_type eff = repack_eff_type(src0->type);
-    if (!no_kq_nc && ne11 >= 2 && ne11 <= 16 &&
+    const int64_t kq_nc_max = eff == GGML_TYPE_Q4_K ? 12 : 16;
+    if (!no_kq_nc && ne11 >= 2 && ne11 <= kq_nc_max &&
         (eff == GGML_TYPE_Q4_K || eff == GGML_TYPE_Q5_K || eff == GGML_TYPE_Q6_K || eff == GGML_TYPE_Q4_0 ||
          eff == GGML_TYPE_IQ4_NL || eff == GGML_TYPE_IQ4_XS || eff == GGML_TYPE_IQ3_S)) {
         switch (eff) {
