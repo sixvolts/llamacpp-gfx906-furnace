@@ -809,6 +809,7 @@ static __global__ __launch_bounds__(256) void mtp_gather_gemv_q4_K_kernel(
         const block_q4_K * __restrict__ W, int K,
         const int32_t    * __restrict__ rows, int M,
         const float      * __restrict__ X,
+        const float      * __restrict__ bias,
         float            * __restrict__ Y) {
     const int  lane   = threadIdx.x & (MTP_DEV_WARP_SIZE - 1);
     const int  j      = blockIdx.x * (blockDim.x / MTP_DEV_WARP_SIZE) + (threadIdx.x / MTP_DEV_WARP_SIZE);
@@ -816,8 +817,9 @@ static __global__ __launch_bounds__(256) void mtp_gather_gemv_q4_K_kernel(
     const int  q      = blockIdx.y;
 
     float acc = 0.0f;
+    int   row = 0;
     if (active) {
-        const int row = rows[(size_t) q * M + j];
+        row = rows[(size_t) q * M + j];
         const float * xq = X + (size_t) q * K;
         const int nb = K / QK_K;
         const block_q4_K * wrow = W + (size_t) row * nb;
@@ -867,7 +869,7 @@ static __global__ __launch_bounds__(256) void mtp_gather_gemv_q4_K_kernel(
         acc += mtp_shfl_xor(acc, off);
     }
     if (active && lane == 0) {
-        Y[(size_t) q * M + j] = acc;
+        Y[(size_t) q * M + j] = acc + (bias != nullptr ? bias[row] : 0.0f);
     }
 }
 
@@ -876,6 +878,7 @@ static __global__ __launch_bounds__(256) void mtp_gather_gemv_q4_K_repacked_kern
         const uint8_t * __restrict__ base, int K, int V,
         const int32_t * __restrict__ rows, int M,
         const float   * __restrict__ X,
+        const float   * __restrict__ bias,
         float         * __restrict__ Y) {
     const int  lane   = threadIdx.x & (MTP_DEV_WARP_SIZE - 1);
     const int  j      = blockIdx.x * (blockDim.x / MTP_DEV_WARP_SIZE) + (threadIdx.x / MTP_DEV_WARP_SIZE);
@@ -883,8 +886,9 @@ static __global__ __launch_bounds__(256) void mtp_gather_gemv_q4_K_repacked_kern
     const int  q      = blockIdx.y;
 
     float acc = 0.0f;
+    int   row = 0;
     if (active) {
-        const int row = rows[(size_t) q * M + j];
+        row = rows[(size_t) q * M + j];
         const float * xq = X + (size_t) q * K;
 
         const int n_sub      = K >> 5;
@@ -928,7 +932,7 @@ static __global__ __launch_bounds__(256) void mtp_gather_gemv_q4_K_repacked_kern
         acc += mtp_shfl_xor(acc, off);
     }
     if (active && lane == 0) {
-        Y[(size_t) q * M + j] = acc;
+        Y[(size_t) q * M + j] = acc + (bias != nullptr ? bias[row] : 0.0f);
     }
 }
 
@@ -936,6 +940,7 @@ static __global__ __launch_bounds__(256) void mtp_gather_gemv_q6_K_kernel(
         const block_q6_K * __restrict__ W, int K,
         const int32_t    * __restrict__ rows, int M,
         const float      * __restrict__ X,
+        const float      * __restrict__ bias,
         float            * __restrict__ Y) {
     const int  lane   = threadIdx.x & (MTP_DEV_WARP_SIZE - 1);
     const int  j      = blockIdx.x * (blockDim.x / MTP_DEV_WARP_SIZE) + (threadIdx.x / MTP_DEV_WARP_SIZE);
@@ -943,8 +948,9 @@ static __global__ __launch_bounds__(256) void mtp_gather_gemv_q6_K_kernel(
     const int  q      = blockIdx.y;
 
     float acc = 0.0f;
+    int   row = 0;
     if (active) {
-        const int row = rows[(size_t) q * M + j];
+        row = rows[(size_t) q * M + j];
         const float * xq = X + (size_t) q * K;
         const int nb = K / QK_K;
         const block_q6_K * wrow = W + (size_t) row * nb;
@@ -1001,7 +1007,7 @@ static __global__ __launch_bounds__(256) void mtp_gather_gemv_q6_K_kernel(
         acc += mtp_shfl_xor(acc, off);
     }
     if (active && lane == 0) {
-        Y[(size_t) q * M + j] = acc;
+        Y[(size_t) q * M + j] = acc + (bias != nullptr ? bias[row] : 0.0f);
     }
 }
 
@@ -1010,6 +1016,7 @@ static __global__ __launch_bounds__(256) void mtp_gather_gemv_q6_K_repacked_kern
         const uint8_t * __restrict__ base, int K, int V,
         const int32_t * __restrict__ rows, int M,
         const float   * __restrict__ X,
+        const float   * __restrict__ bias,
         float         * __restrict__ Y) {
     const int  lane   = threadIdx.x & (MTP_DEV_WARP_SIZE - 1);
     const int  j      = blockIdx.x * (blockDim.x / MTP_DEV_WARP_SIZE) + (threadIdx.x / MTP_DEV_WARP_SIZE);
@@ -1017,8 +1024,9 @@ static __global__ __launch_bounds__(256) void mtp_gather_gemv_q6_K_repacked_kern
     const int  q      = blockIdx.y;
 
     float acc = 0.0f;
+    int   row = 0;
     if (active) {
-        const int row = rows[(size_t) q * M + j];
+        row = rows[(size_t) q * M + j];
         const float * xq = X + (size_t) q * K;
 
         const int n_sub      = K >> 5;
@@ -1070,7 +1078,7 @@ static __global__ __launch_bounds__(256) void mtp_gather_gemv_q6_K_repacked_kern
         acc += mtp_shfl_xor(acc, off);
     }
     if (active && lane == 0) {
-        Y[(size_t) q * M + j] = acc;
+        Y[(size_t) q * M + j] = acc + (bias != nullptr ? bias[row] : 0.0f);
     }
 }
 
@@ -1078,6 +1086,7 @@ static __global__ __launch_bounds__(256) void mtp_gather_gemv_q8_0_kernel(
         const block_q8_0 * __restrict__ W, int K,
         const int32_t    * __restrict__ rows, int M,
         const float      * __restrict__ X,
+        const float      * __restrict__ bias,
         float            * __restrict__ Y) {
     const int  lane   = threadIdx.x & (MTP_DEV_WARP_SIZE - 1);
     const int  j      = blockIdx.x * (blockDim.x / MTP_DEV_WARP_SIZE) + (threadIdx.x / MTP_DEV_WARP_SIZE);
@@ -1085,8 +1094,9 @@ static __global__ __launch_bounds__(256) void mtp_gather_gemv_q8_0_kernel(
     const int  q      = blockIdx.y;
 
     float acc = 0.0f;
+    int   row = 0;
     if (active) {
-        const int row = rows[(size_t) q * M + j];
+        row = rows[(size_t) q * M + j];
         const float * xq = X + (size_t) q * K;
         const int nb = K / QK8_0;
         const block_q8_0 * wrow = W + (size_t) row * nb;
@@ -1111,7 +1121,7 @@ static __global__ __launch_bounds__(256) void mtp_gather_gemv_q8_0_kernel(
         acc += mtp_shfl_xor(acc, off);
     }
     if (active && lane == 0) {
-        Y[(size_t) q * M + j] = acc;
+        Y[(size_t) q * M + j] = acc + (bias != nullptr ? bias[row] : 0.0f);
     }
 }
 
@@ -1119,6 +1129,7 @@ static __global__ __launch_bounds__(256) void mtp_gather_gemv_q8_0_repacked_kern
         const uint8_t * __restrict__ base, int K, int V,
         const int32_t * __restrict__ rows, int M,
         const float   * __restrict__ X,
+        const float   * __restrict__ bias,
         float         * __restrict__ Y) {
     const int  lane   = threadIdx.x & (MTP_DEV_WARP_SIZE - 1);
     const int  j      = blockIdx.x * (blockDim.x / MTP_DEV_WARP_SIZE) + (threadIdx.x / MTP_DEV_WARP_SIZE);
@@ -1126,8 +1137,9 @@ static __global__ __launch_bounds__(256) void mtp_gather_gemv_q8_0_repacked_kern
     const int  q      = blockIdx.y;
 
     float acc = 0.0f;
+    int   row = 0;
     if (active) {
-        const int row = rows[(size_t) q * M + j];
+        row = rows[(size_t) q * M + j];
         const float * xq = X + (size_t) q * K;
 
         const int n_sub     = K >> 5;
@@ -1162,18 +1174,67 @@ static __global__ __launch_bounds__(256) void mtp_gather_gemv_q8_0_repacked_kern
         acc += mtp_shfl_xor(acc, off);
     }
     if (active && lane == 0) {
-        Y[(size_t) q * M + j] = acc;
+        Y[(size_t) q * M + j] = acc + (bias != nullptr ? bias[row] : 0.0f);
+    }
+}
+
+// Vectorized BF16 / F16 gathered GEMV: 4 elements per lane step (uint2 + float4)
+template <bool kIsBF16>
+static __global__ __launch_bounds__(256) void mtp_gather_gemv_f16_bf16_kernel(
+        const uint16_t * __restrict__ W, int K,
+        const int32_t  * __restrict__ rows, int M,
+        const float    * __restrict__ X,
+        const float    * __restrict__ bias,
+        float          * __restrict__ Y) {
+    const int  lane   = threadIdx.x & (MTP_DEV_WARP_SIZE - 1);
+    const int  j      = blockIdx.x * (blockDim.x / MTP_DEV_WARP_SIZE) + (threadIdx.x / MTP_DEV_WARP_SIZE);
+    const bool active = (j < M);
+    const int  q      = blockIdx.y;
+
+    float acc = 0.0f;
+    int   row = 0;
+    if (active) {
+        row = rows[(size_t) q * M + j];
+        const float    * xq   = X + (size_t) q * K;
+        const uint16_t * wrow = W + (size_t) row * K;
+        const int n4 = K >> 2;
+        for (int c4 = lane; c4 < n4; c4 += MTP_DEV_WARP_SIZE) {
+            const uint2  w4 = *reinterpret_cast<const uint2  *>(wrow + c4 * 4);
+            const float4 xv = *reinterpret_cast<const float4 *>(xq   + c4 * 4);
+            if constexpr (kIsBF16) {
+                acc = fmaf(__uint_as_float(w4.x << 16),          xv.x, acc);
+                acc = fmaf(__uint_as_float(w4.x & 0xFFFF0000u),  xv.y, acc);
+                acc = fmaf(__uint_as_float(w4.y << 16),          xv.z, acc);
+                acc = fmaf(__uint_as_float(w4.y & 0xFFFF0000u),  xv.w, acc);
+            } else {
+                const float2 f0 = __half22float2(*reinterpret_cast<const half2 *>(&w4.x));
+                const float2 f1 = __half22float2(*reinterpret_cast<const half2 *>(&w4.y));
+                acc = fmaf(f0.x, xv.x, acc);
+                acc = fmaf(f0.y, xv.y, acc);
+                acc = fmaf(f1.x, xv.z, acc);
+                acc = fmaf(f1.y, xv.w, acc);
+            }
+        }
+    }
+    #pragma unroll
+    for (int off = MTP_DEV_WARP_SIZE / 2; off > 0; off >>= 1) {
+        acc += mtp_shfl_xor(acc, off);
+    }
+    if (active && lane == 0) {
+        Y[(size_t) q * M + j] = acc + (bias != nullptr ? bias[row] : 0.0f);
     }
 }
 
 bool ggml_cuda_internal_mtp_gather_gemv_supported(const ggml_tensor * op) {
-    const ggml_tensor * w   = op->src[0];
-    const ggml_tensor * x   = op->src[1];
-    const ggml_tensor * ids = op->src[2];
+    const ggml_tensor * w    = op->src[0];
+    const ggml_tensor * x    = op->src[1];
+    const ggml_tensor * ids  = op->src[2];
+    const ggml_tensor * bias = op->src[3];
     if (w == nullptr || x == nullptr || ids == nullptr) {
         return false;
     }
-    if (w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q6_K && w->type != GGML_TYPE_Q8_0) {
+    if (w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q6_K && w->type != GGML_TYPE_Q8_0 &&
+        w->type != GGML_TYPE_BF16 && w->type != GGML_TYPE_F16) {
         return false;
     }
     if (x->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || op->type != GGML_TYPE_F32) {
@@ -1183,7 +1244,7 @@ bool ggml_cuda_internal_mtp_gather_gemv_supported(const ggml_tensor * op) {
         !ggml_is_contiguous(ids) || !ggml_is_contiguous(op)) {
         return false;
     }
-    if ((x->view_offs % 16) != 0) {
+    if ((x->view_offs % 16) != 0 || (ids->view_offs % 4) != 0 || (op->view_offs % 4) != 0) {
         return false;
     }
     if (ggml_n_dims(w) != 2 || ggml_n_dims(x) > 2 || ggml_n_dims(ids) > 2 ||
@@ -1194,23 +1255,32 @@ bool ggml_cuda_internal_mtp_gather_gemv_supported(const ggml_tensor * op) {
     const int64_t V = w->ne[1];
     const int64_t M = ids->ne[0];
     const int64_t N = ids->ne[1];
-    if (K < 32 || (K % 32 != 0) || ((w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q6_K) && (K % QK_K != 0))) {
+    if (bias != nullptr) {
+        if (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) || (bias->view_offs % 4) != 0 ||
+            ggml_n_dims(bias) != 1 || bias->ne[0] != V) {
+            return false;
+        }
+    }
+    if (K < 32 || K > INT32_MAX || (K % 32 != 0) ||
+        ((w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q6_K) && (K % QK_K != 0))) {
         return false;
     }
-    if (V < 1 || M < 1 || N < 1 || N > 65535) {
+    if (V < 1 || M < 1 || M > INT32_MAX - 8 || N < 1 || N > 65535) {
         return false;
     }
     return x->ne[0] == K && x->ne[1] == N && op->ne[0] == M && op->ne[1] == N;
 }
 
 void ggml_cuda_internal_mtp_gather_gemv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * w   = dst->src[0];
-    const ggml_tensor * x   = dst->src[1];
-    const ggml_tensor * ids = dst->src[2];
+    const ggml_tensor * w    = dst->src[0];
+    const ggml_tensor * x    = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    const ggml_tensor * bias = dst->src[3];
     const int K = (int) w->ne[0];
     const int V = (int) w->ne[1];
     const int M = (int) ids->ne[0];
     const int N = (int) ids->ne[1];
+    const float * bias_ptr = bias != nullptr ? (const float *) bias->data : nullptr;
     const int warp_size    = ggml_cuda_info().devices[ctx.device].warp_size;
     const int rows_per_blk = 256 / warp_size;
     const dim3 grid((M + rows_per_blk - 1) / rows_per_blk, N);
@@ -1220,32 +1290,40 @@ void ggml_cuda_internal_mtp_gather_gemv(ggml_backend_cuda_context & ctx, ggml_te
         if (is_repacked) {
             mtp_gather_gemv_q6_K_repacked_kernel<<<grid, 256, 0, ctx.stream()>>>(
                 (const uint8_t *) w->data, K, V, (const int32_t *) ids->data, M,
-                (const float *) x->data, (float *) dst->data);
+                (const float *) x->data, bias_ptr, (float *) dst->data);
         } else {
             mtp_gather_gemv_q6_K_kernel<<<grid, 256, 0, ctx.stream()>>>(
                 (const block_q6_K *) w->data, K, (const int32_t *) ids->data, M,
-                (const float *) x->data, (float *) dst->data);
+                (const float *) x->data, bias_ptr, (float *) dst->data);
         }
     } else if (w->type == GGML_TYPE_Q8_0) {
         if (is_repacked) {
             mtp_gather_gemv_q8_0_repacked_kernel<<<grid, 256, 0, ctx.stream()>>>(
                 (const uint8_t *) w->data, K, V, (const int32_t *) ids->data, M,
-                (const float *) x->data, (float *) dst->data);
+                (const float *) x->data, bias_ptr, (float *) dst->data);
         } else {
             mtp_gather_gemv_q8_0_kernel<<<grid, 256, 0, ctx.stream()>>>(
                 (const block_q8_0 *) w->data, K, (const int32_t *) ids->data, M,
-                (const float *) x->data, (float *) dst->data);
+                (const float *) x->data, bias_ptr, (float *) dst->data);
         }
-    } else {
+    } else if (w->type == GGML_TYPE_Q4_K) {
         if (is_repacked) {
             mtp_gather_gemv_q4_K_repacked_kernel<<<grid, 256, 0, ctx.stream()>>>(
                 (const uint8_t *) w->data, K, V, (const int32_t *) ids->data, M,
-                (const float *) x->data, (float *) dst->data);
+                (const float *) x->data, bias_ptr, (float *) dst->data);
         } else {
             mtp_gather_gemv_q4_K_kernel<<<grid, 256, 0, ctx.stream()>>>(
                 (const block_q4_K *) w->data, K, (const int32_t *) ids->data, M,
-                (const float *) x->data, (float *) dst->data);
+                (const float *) x->data, bias_ptr, (float *) dst->data);
         }
+    } else if (w->type == GGML_TYPE_BF16) {
+        mtp_gather_gemv_f16_bf16_kernel<true><<<grid, 256, 0, ctx.stream()>>>(
+            (const uint16_t *) w->data, K, (const int32_t *) ids->data, M,
+            (const float *) x->data, bias_ptr, (float *) dst->data);
+    } else {
+        mtp_gather_gemv_f16_bf16_kernel<false><<<grid, 256, 0, ctx.stream()>>>(
+            (const uint16_t *) w->data, K, (const int32_t *) ids->data, M,
+            (const float *) x->data, bias_ptr, (float *) dst->data);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -1467,5 +1545,911 @@ void ggml_cuda_internal_mtp_unpack_topk_ids(ggml_backend_cuda_context & ctx, ggm
 
     mtp_unpack_topk_ids_kernel<<<blocks, 128, 0, ctx.stream()>>>(
         (const int32_t *) packed->data, k_top, N, (int32_t *) dst->data);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// ----------------------------------------------------------------------------
+// Op 6: dspark_markov_build (2-bit {-3,-1,+1,+3} sign+mag table + pre-permuted bias)
+//   src[0]: W_m2 (BF16, F16, or canonical Q8_0, [R, V_m2])
+//   src[1]: b_m2 (optional F32 [V_m2])
+//   dst:    I32 [V_pad, 2 * (R/32) + 3]
+// ----------------------------------------------------------------------------
+static constexpr int DSPARK_MAX_MARKOV_WORDS = 32; // R <= 1024
+static constexpr int DSPARK_MAX_MARKOV_R     = DSPARK_MAX_MARKOV_WORDS * 32;
+
+template <int kMode> // 0=BF16, 1=F16, 2=Q8_0
+static __global__ void dspark_markov_build_kernel(
+        const void  * __restrict__ W_raw,
+        const float * __restrict__ bias,
+        int V, int R, int n_waves, int V_pad,
+        uint32_t    * __restrict__ table) {
+    const int slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot >= V_pad) {
+        return;
+    }
+    const int wave    = slot >> 8;
+    const int local   = slot & 255;
+    const int row     = local * n_waves + wave;
+    const int n_words = R >> 5;
+
+    if (row >= V) {
+        for (int w = 0; w < 2 * n_words + 3; ++w) {
+            table[(size_t) w * V_pad + slot] = 0u;
+        }
+        return;
+    }
+
+    auto read_elem = [&](int c) -> float {
+        if constexpr (kMode == 0) {
+            const uint16_t u = reinterpret_cast<const uint16_t *>(W_raw)[(size_t) row * R + c];
+            return __uint_as_float((uint32_t) u << 16);
+        } else if constexpr (kMode == 1) {
+            const half h = reinterpret_cast<const half *>(W_raw)[(size_t) row * R + c];
+            return __half2float(h);
+        } else {
+            const int nb = R / QK8_0;
+            const block_q8_0 & blk = reinterpret_cast<const block_q8_0 *>(W_raw)[(size_t) row * nb + (c >> 5)];
+            return __half2float(blk.d) * (float) blk.qs[c & 31];
+        }
+    };
+
+    float abs_sum = 0.0f;
+    for (int c = 0; c < R; ++c) {
+        const float v = read_elem(c);
+        if (isfinite(v)) {
+            abs_sum += fabsf(v);
+        }
+    }
+    const float thresh = 1.23f * (abs_sum / (float) R);
+
+    int hi_cnt = 0;
+    for (int w = 0; w < n_words; ++w) {
+        uint32_t sgn_w = 0u;
+        uint32_t hi_w  = 0u;
+        const int c_base = w << 5;
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            const float vf = read_elem(c_base + i);
+            const float v  = isfinite(vf) ? vf : 0.0f;
+            if (v >= 0.0f) {
+                sgn_w |= (1u << i);
+            }
+            if (fabsf(v) > thresh) {
+                hi_w |= (1u << i);
+            }
+        }
+        hi_cnt += __popc(hi_w);
+        table[(size_t) w * V_pad + slot]             = sgn_w;
+        table[(size_t)(n_words + w) * V_pad + slot]  = hi_w;
+    }
+
+    const float sc = abs_sum / (float)(R + 2 * hi_cnt);
+    const float bv = (bias != nullptr) ? bias[row] : 0.0f;
+    table[(size_t)(2 * n_words + 0) * V_pad + slot] = (uint32_t) hi_cnt;
+    reinterpret_cast<float *>(table + (size_t)(2 * n_words + 1) * V_pad)[slot] = isfinite(sc) ? sc : 0.0f;
+    reinterpret_cast<float *>(table + (size_t)(2 * n_words + 2) * V_pad)[slot] = isfinite(bv) ? bv : 0.0f;
+}
+
+bool ggml_cuda_internal_dspark_markov_build_supported(const ggml_tensor * op) {
+    const ggml_tensor * w = op->src[0];
+    const ggml_tensor * b = op->src[1];
+    if (w == nullptr || op->type != GGML_TYPE_I32) {
+        return false;
+    }
+    if (w->type != GGML_TYPE_BF16 && w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    if (w->buffer != nullptr && ggml_backend_buft_is_cuda_repack(ggml_backend_buffer_get_type(w->buffer))) {
+        return false;
+    }
+    if (w->view_src != nullptr || !ggml_is_contiguous(w) || !ggml_is_contiguous(op) || (op->view_offs % 4) != 0) {
+        return false;
+    }
+    if (ggml_n_dims(w) != 2 || op->ne[2] != 1 || op->ne[3] != 1) {
+        return false;
+    }
+    const int64_t R = w->ne[0];
+    const int64_t V = w->ne[1];
+    if (R < 32 || R > DSPARK_MAX_MARKOV_R || (R % 32 != 0)) {
+        return false;
+    }
+    if (V < MTP_ROWS_PER_WAVE || V > op->ne[0] || op->ne[0] > INT32_MAX - 2048 ||
+        (op->ne[0] % MTP_ROWS_PER_WAVE != 0)) {
+        return false;
+    }
+    if (b != nullptr) {
+        if (b->type != GGML_TYPE_F32 || !ggml_is_contiguous(b) || (b->view_offs % 4) != 0 ||
+            ggml_n_dims(b) != 1 || b->ne[0] != V) {
+            return false;
+        }
+    }
+    return op->ne[1] == 2 * (R / 32) + 3;
+}
+
+void ggml_cuda_internal_dspark_markov_build(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * w = dst->src[0];
+    const ggml_tensor * b = dst->src[1];
+    const int R       = (int) w->ne[0];
+    const int V       = (int) w->ne[1];
+    const int V_pad   = (int) dst->ne[0];
+    const int n_waves = V_pad / MTP_ROWS_PER_WAVE;
+    const int blocks  = (V_pad + 255) / 256;
+    const float * b_ptr = b != nullptr ? (const float *) b->data : nullptr;
+
+    if (w->type == GGML_TYPE_BF16) {
+        dspark_markov_build_kernel<0><<<blocks, 256, 0, ctx.stream()>>>(
+            w->data, b_ptr, V, R, n_waves, V_pad, (uint32_t *) dst->data);
+    } else if (w->type == GGML_TYPE_F16) {
+        dspark_markov_build_kernel<1><<<blocks, 256, 0, ctx.stream()>>>(
+            w->data, b_ptr, V, R, n_waves, V_pad, (uint32_t *) dst->data);
+    } else {
+        dspark_markov_build_kernel<2><<<blocks, 256, 0, ctx.stream()>>>(
+            w->data, b_ptr, V, R, n_waves, V_pad, (uint32_t *) dst->data);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// ----------------------------------------------------------------------------
+// Op 7: mtp_sign_scores (calibrated FP16 approximate logits in wave-interleaved order)
+//   src[0]: mtp_sign_table (I32 [V_pad, K/32 + 1])
+//   src[1]: x              (F32 [K, N])
+//   dst:    F16 [V_pad, N]
+// ----------------------------------------------------------------------------
+template <int kR, int kFixedWords>
+static __global__ __launch_bounds__(256, 2) void mtp_sign_scores_bitslice3_kernel(
+        const uint32_t * __restrict__ table,
+        int K, int n_waves, int V_pad,
+        const float    * __restrict__ x,
+        int rows,
+        half           * __restrict__ out_f16) {
+    constexpr int kThreads     = 256;
+    constexpr int kBits        = 3;
+    constexpr int kWavesPerBlk = kThreads / MTP_DEV_WARP_SIZE;
+    constexpr int kRowsPerThr  = MTP_ROWS_PER_WAVE / MTP_DEV_WARP_SIZE;
+    constexpr int kRowsPerBlk  = kWavesPerBlk * MTP_ROWS_PER_WAVE;
+    constexpr int kLdsWords    = (kFixedWords > 0 && kFixedWords <= MTP_MAX_WORDS) ? kFixedWords : MTP_MAX_WORDS;
+    static_assert(kRowsPerThr % 4 == 0, "kRowsPerThr must be a multiple of 4 for uint4 loads");
+
+    __shared__ uint32_t s_nxb[kLdsWords * kR * kBits];
+    __shared__ float    s_reduce[kWavesPerBlk * kR];
+
+    const int tid     = threadIdx.x;
+    const int lane    = tid & (MTP_DEV_WARP_SIZE - 1);
+    const int wave    = tid / MTP_DEV_WARP_SIZE;
+    const int n_words = (kFixedWords > 0) ? kFixedWords : (K >> 5);
+
+    float scale_dn[kR];
+    float inv_clip[kR];
+    float q_unit[kR];
+    #pragma unroll
+    for (int r = 0; r < kR; ++r) {
+        const float * xp = x + (size_t)(r < rows ? r : 0) * K;
+        float ma = 0.0f;
+        for (int c = tid; c < K; c += kThreads) {
+            const float v = xp[c];
+            if (isfinite(v)) {
+                ma = fmaxf(ma, fabsf(v));
+            }
+        }
+        #pragma unroll
+        for (int off = MTP_DEV_WARP_SIZE / 2; off > 0; off >>= 1) {
+            ma = fmaxf(ma, mtp_shfl_xor(ma, off));
+        }
+        if (lane == 0) {
+            s_reduce[r * kWavesPerBlk + wave] = ma;
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int r = 0; r < kR; ++r) {
+        float ma = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < kWavesPerBlk; ++w) {
+            ma = fmaxf(ma, s_reduce[r * kWavesPerBlk + w]);
+        }
+        if (ma <= 1e-35f) {
+            scale_dn[r] = 0.0f;
+        } else if (ma > 1e16f) {
+            scale_dn[r] = 1e-23f;
+        } else if (ma < 1e-16f) {
+            scale_dn[r] = 1e23f;
+        } else {
+            scale_dn[r] = 1.0f;
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int r = 0; r < kR; ++r) {
+        const float * xp = x + (size_t)(r < rows ? r : 0) * K;
+        const float sd = scale_dn[r];
+        float ss = 0.0f;
+        if (sd > 0.0f) {
+            for (int c = tid; c < K; c += kThreads) {
+                const float v = xp[c];
+                if (isfinite(v)) {
+                    const float vs = v * sd;
+                    ss = fmaf(vs, vs, ss);
+                }
+            }
+        }
+        #pragma unroll
+        for (int off = MTP_DEV_WARP_SIZE / 2; off > 0; off >>= 1) {
+            ss += mtp_shfl_xor(ss, off);
+        }
+        if (lane == 0) {
+            s_reduce[r * kWavesPerBlk + wave] = ss;
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int r = 0; r < kR; ++r) {
+        float ss = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < kWavesPerBlk; ++w) {
+            ss += s_reduce[r * kWavesPerBlk + w];
+        }
+        if (scale_dn[r] == 0.0f || !isfinite(ss) || ss <= 0.0f) {
+            scale_dn[r] = 0.0f;
+            inv_clip[r] = 0.0f;
+            q_unit[r]   = 0.0f;
+        } else {
+            const float rms_s = sqrtf(fmaxf(ss / (float) K, 1e-30f));
+            inv_clip[r] = 4.0f / (3.0f * rms_s);
+            q_unit[r]   = (3.0f * rms_s) / (8.0f * scale_dn[r]);
+        }
+    }
+    __syncthreads();
+
+    const int total_wq = n_words * kR;
+    for (int t = tid; t < total_wq; t += kThreads) {
+        const int wi = t / kR;
+        const int r  = t % kR;
+        const float * xp = x + (size_t)(r < rows ? r : 0) * K + (wi << 5);
+        const float sd  = scale_dn[r];
+        const float inv = inv_clip[r];
+        uint32_t p0 = 0u, p1 = 0u, p2 = 0u;
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            const float vf = xp[i];
+            const float vn = isfinite(vf) ? (vf * sd) * inv : 0.0f;
+            int k = (int) floorf(vn + 4.0f);
+            k = (k < 0) ? 0 : ((k > 7) ? 7 : k);
+            const uint32_t bit = 1u << i;
+            if (k & 1) p0 |= bit;
+            if (k & 2) p1 |= bit;
+            if (k & 4) p2 |= bit;
+        }
+        const int base = (wi * kR + r) * kBits;
+        s_nxb[base + 0] = ~p0;
+        s_nxb[base + 1] = ~p1;
+        s_nxb[base + 2] = ~p2;
+    }
+    __syncthreads();
+
+    const float * scale  = reinterpret_cast<const float *>(table + (size_t) n_words * V_pad);
+    const int num_chunks = (V_pad + kRowsPerBlk - 1) / kRowsPerBlk;
+    const int K_eff      = n_words * 32;
+    const int K_bias     = K_eff * 7;
+
+    for (int chunk = blockIdx.x; chunk < num_chunks; chunk += gridDim.x) {
+        const int wave_global = chunk * kWavesPerBlk + wave;
+        if (wave_global >= n_waves) {
+            continue;
+        }
+        const int sbase = wave_global * MTP_ROWS_PER_WAVE + lane * kRowsPerThr;
+
+        float scores[kR][kRowsPerThr];
+
+        if constexpr (kR <= 2) {
+            int acc[kRowsPerThr][kR][kBits];
+            #pragma unroll
+            for (int u = 0; u < kRowsPerThr; ++u) {
+                #pragma unroll
+                for (int r = 0; r < kR; ++r) {
+                    acc[u][r][0] = 0;
+                    acc[u][r][1] = 0;
+                    acc[u][r][2] = 0;
+                }
+            }
+            for (int wi = 0; wi < n_words; ++wi) {
+                const size_t woff = (size_t) wi * V_pad;
+                uint32_t nxb[kR][kBits];
+                #pragma unroll
+                for (int r = 0; r < kR; ++r) {
+                    const int base = (wi * kR + r) * kBits;
+                    nxb[r][0] = s_nxb[base + 0];
+                    nxb[r][1] = s_nxb[base + 1];
+                    nxb[r][2] = s_nxb[base + 2];
+                }
+                #pragma unroll
+                for (int u = 0; u < kRowsPerThr; u += 4) {
+                    const uint4 p4 = *reinterpret_cast<const uint4 *>(table + woff + sbase + u);
+                    const uint32_t ws[4] = { p4.x, p4.y, p4.z, p4.w };
+                    #pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        const uint32_t wd = ws[s];
+                        #pragma unroll
+                        for (int r = 0; r < kR; ++r) {
+                            acc[u + s][r][0] += __popc(wd ^ nxb[r][0]);
+                            acc[u + s][r][1] += __popc(wd ^ nxb[r][1]);
+                            acc[u + s][r][2] += __popc(wd ^ nxb[r][2]);
+                        }
+                    }
+                }
+            }
+            #pragma unroll
+            for (int u = 0; u < kRowsPerThr; ++u) {
+                #pragma unroll
+                for (int r = 0; r < kR; ++r) {
+                    const int tot = (2 * acc[u][r][0] - K_eff)
+                                  + ((2 * acc[u][r][1] - K_eff) << 1)
+                                  + ((2 * acc[u][r][2] - K_eff) << 2);
+                    scores[r][u] = (float) tot;
+                }
+            }
+        } else {
+            int acc[kRowsPerThr][kR];
+            #pragma unroll
+            for (int u = 0; u < kRowsPerThr; ++u) {
+                #pragma unroll
+                for (int r = 0; r < kR; ++r) {
+                    acc[u][r] = 0;
+                }
+            }
+            for (int wi = 0; wi < n_words; ++wi) {
+                const size_t woff = (size_t) wi * V_pad;
+                uint32_t wreg[kRowsPerThr];
+                #pragma unroll
+                for (int u = 0; u < kRowsPerThr; u += 4) {
+                    const uint4 p4 = *reinterpret_cast<const uint4 *>(table + woff + sbase + u);
+                    wreg[u + 0] = p4.x;
+                    wreg[u + 1] = p4.y;
+                    wreg[u + 2] = p4.z;
+                    wreg[u + 3] = p4.w;
+                }
+                #pragma unroll
+                for (int r = 0; r < kR; ++r) {
+                    const int base = (wi * kR + r) * kBits;
+                    const uint32_t nxb0 = s_nxb[base + 0];
+                    const uint32_t nxb1 = s_nxb[base + 1];
+                    const uint32_t nxb2 = s_nxb[base + 2];
+                    #pragma unroll
+                    for (int u = 0; u < kRowsPerThr; ++u) {
+                        const uint32_t wd = wreg[u];
+                        acc[u][r] += __popc(wd ^ nxb0)
+                                   + (__popc(wd ^ nxb1) << 1)
+                                   + (__popc(wd ^ nxb2) << 2);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int u = 0; u < kRowsPerThr; ++u) {
+                #pragma unroll
+                for (int r = 0; r < kR; ++r) {
+                    scores[r][u] = (float)(2 * acc[u][r] - K_bias);
+                }
+            }
+        }
+
+        float sc[kRowsPerThr];
+        #pragma unroll
+        for (int u = 0; u < kRowsPerThr; u += 4) {
+            const float4 s4 = *reinterpret_cast<const float4 *>(scale + sbase + u);
+            sc[u + 0] = s4.x;
+            sc[u + 1] = s4.y;
+            sc[u + 2] = s4.z;
+            sc[u + 3] = s4.w;
+        }
+
+        #pragma unroll
+        for (int r = 0; r < kR; ++r) {
+            if (r >= rows) {
+                break;
+            }
+            const float qu = q_unit[r];
+            half * out_r = out_f16 + (size_t) r * V_pad + sbase;
+            #pragma unroll
+            for (int u = 0; u < kRowsPerThr; u += 2) {
+                float v0 = sc[u + 0] * qu * scores[r][u + 0];
+                float v1 = sc[u + 1] * qu * scores[r][u + 1];
+                v0 = isnan(v0) ? 0.0f : fminf(fmaxf(v0, -65504.0f), 65504.0f);
+                v1 = isnan(v1) ? 0.0f : fminf(fmaxf(v1, -65504.0f), 65504.0f);
+                *reinterpret_cast<half2 *>(out_r + u) = __floats2half2_rn(v0, v1);
+            }
+        }
+    }
+}
+
+template <int kR>
+static void dispatch_sign_scores_words(
+        cudaStream_t stream, int grid,
+        const uint32_t * table, int K, int n_waves, int V_pad,
+        const float * x, int rows, half * out_f16) {
+    const int n_words = K / 32;
+    switch (n_words) {
+        case 64:
+            mtp_sign_scores_bitslice3_kernel<kR, 64><<<grid, 256, 0, stream>>>(
+                table, K, n_waves, V_pad, x, rows, out_f16);
+            break;
+        case 72:
+            mtp_sign_scores_bitslice3_kernel<kR, 72><<<grid, 256, 0, stream>>>(
+                table, K, n_waves, V_pad, x, rows, out_f16);
+            break;
+        case 128:
+            mtp_sign_scores_bitslice3_kernel<kR, 128><<<grid, 256, 0, stream>>>(
+                table, K, n_waves, V_pad, x, rows, out_f16);
+            break;
+        case 160:
+            mtp_sign_scores_bitslice3_kernel<kR, 160><<<grid, 256, 0, stream>>>(
+                table, K, n_waves, V_pad, x, rows, out_f16);
+            break;
+        case 208:
+            mtp_sign_scores_bitslice3_kernel<kR, 208><<<grid, 256, 0, stream>>>(
+                table, K, n_waves, V_pad, x, rows, out_f16);
+            break;
+        default:
+            mtp_sign_scores_bitslice3_kernel<kR, 0><<<grid, 256, 0, stream>>>(
+                table, K, n_waves, V_pad, x, rows, out_f16);
+            break;
+    }
+}
+
+bool ggml_cuda_internal_mtp_sign_scores_supported(const ggml_tensor * op) {
+    const ggml_tensor * table = op->src[0];
+    const ggml_tensor * x     = op->src[1];
+    if (table == nullptr || x == nullptr) {
+        return false;
+    }
+    if (table->type != GGML_TYPE_I32 || x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F16) {
+        return false;
+    }
+    if (!ggml_is_contiguous(table) || !ggml_is_contiguous(x) || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    if ((table->view_offs % 16) != 0 || (x->view_offs % 4) != 0 || (op->view_offs % 8) != 0) {
+        return false;
+    }
+    if (ggml_n_dims(table) != 2 || ggml_n_dims(x) > 2 || op->ne[2] != 1 || op->ne[3] != 1) {
+        return false;
+    }
+    const int64_t K     = x->ne[0];
+    const int64_t N     = x->ne[1];
+    const int64_t V_pad = table->ne[0];
+    if (V_pad < MTP_ROWS_PER_WAVE || (V_pad % MTP_ROWS_PER_WAVE != 0) || V_pad > INT32_MAX - 2048) {
+        return false;
+    }
+    if (K < 32 || K > MTP_MAX_K || (K % 32 != 0)) {
+        return false;
+    }
+    if (N < 1 || N > 65535) {
+        return false;
+    }
+    return table->ne[1] == (K / 32) + 1 && op->ne[0] == V_pad && op->ne[1] == N;
+}
+
+void ggml_cuda_internal_mtp_sign_scores(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * table = dst->src[0];
+    const ggml_tensor * x     = dst->src[1];
+    const int K       = (int) x->ne[0];
+    const int N       = (int) x->ne[1];
+    const int V_pad   = (int) table->ne[0];
+    const int n_waves = V_pad / MTP_ROWS_PER_WAVE;
+
+    const int warp_size    = ggml_cuda_info().devices[ctx.device].warp_size;
+    const int rows_per_blk = (256 / warp_size) * MTP_ROWS_PER_WAVE;
+    const int grid         = (V_pad + rows_per_blk - 1) / rows_per_blk;
+
+    for (int q0 = 0; q0 < N; q0 += 8) {
+        const int rows = std::min(8, N - q0);
+        const float * xq = (const float *) x->data + (size_t) q0 * K;
+        half        * oq = (half *) dst->data      + (size_t) q0 * V_pad;
+        if (rows == 1) {
+            dispatch_sign_scores_words<1>(ctx.stream(), grid, (const uint32_t *) table->data, K, n_waves, V_pad, xq, rows, oq);
+        } else if (rows == 2) {
+            dispatch_sign_scores_words<2>(ctx.stream(), grid, (const uint32_t *) table->data, K, n_waves, V_pad, xq, rows, oq);
+        } else if (rows <= 4) {
+            dispatch_sign_scores_words<4>(ctx.stream(), grid, (const uint32_t *) table->data, K, n_waves, V_pad, xq, rows, oq);
+        } else {
+            dispatch_sign_scores_words<8>(ctx.stream(), grid, (const uint32_t *) table->data, K, n_waves, V_pad, xq, rows, oq);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// ----------------------------------------------------------------------------
+// Op 8: dspark_joint_shortlist (2-bit Markov sketch + precomputed FP16 approx_base + bias)
+//   src[0]: dspark_markov_sign_table (I32 [V_pad, 2*(R/32) + 3])
+//   src[1]: markov                   (F32 [R, N])
+//   src[2]: approx_base              (F16 [V_pad, N], wave-interleaved slot order)
+//   op_params[+0]: int32_t V_limit
+//   op_params[+1]: int32_t k_per_wave (1 or 2)
+//   dst:    I32 [n_waves * k_per_wave, N]
+// ----------------------------------------------------------------------------
+template <int kR, int kPerWave, int kFixedWords>
+static __global__ __launch_bounds__(256, 2) void dspark_joint_shortlist_kernel(
+        const uint32_t * __restrict__ table,
+        int V_limit, int R, int n_waves, int V_pad,
+        const float    * __restrict__ m,
+        const half     * __restrict__ approx_base,
+        int rows,
+        int32_t        * __restrict__ ids,
+        int ld_ids) {
+    constexpr int kThreads     = 256;
+    constexpr int kBits        = 3;
+    constexpr int kWavesPerBlk = kThreads / MTP_DEV_WARP_SIZE;
+    constexpr int kRowsPerThr  = MTP_ROWS_PER_WAVE / MTP_DEV_WARP_SIZE;
+    constexpr int kRowsPerBlk  = kWavesPerBlk * MTP_ROWS_PER_WAVE;
+    constexpr int kLdsWords    = (kFixedWords > 0 && kFixedWords <= DSPARK_MAX_MARKOV_WORDS) ? kFixedWords : DSPARK_MAX_MARKOV_WORDS;
+    static_assert(kRowsPerThr % 4 == 0, "kRowsPerThr must be a multiple of 4 for uint4 loads");
+
+    __shared__ uint32_t s_nxb[kLdsWords * kR * kBits];
+    __shared__ float    s_reduce[kWavesPerBlk * kR];
+
+    const int tid     = threadIdx.x;
+    const int lane    = tid & (MTP_DEV_WARP_SIZE - 1);
+    const int wave    = tid / MTP_DEV_WARP_SIZE;
+    const int n_words = (kFixedWords > 0) ? kFixedWords : (R >> 5);
+
+    float scale_dn[kR];
+    float inv_clip[kR];
+    float q_unit[kR];
+    #pragma unroll
+    for (int r = 0; r < kR; ++r) {
+        const float * mp = m + (size_t)(r < rows ? r : 0) * R;
+        float ma = 0.0f;
+        for (int c = tid; c < R; c += kThreads) {
+            const float v = mp[c];
+            if (isfinite(v)) {
+                ma = fmaxf(ma, fabsf(v));
+            }
+        }
+        #pragma unroll
+        for (int off = MTP_DEV_WARP_SIZE / 2; off > 0; off >>= 1) {
+            ma = fmaxf(ma, mtp_shfl_xor(ma, off));
+        }
+        if (lane == 0) {
+            s_reduce[r * kWavesPerBlk + wave] = ma;
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int r = 0; r < kR; ++r) {
+        float ma = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < kWavesPerBlk; ++w) {
+            ma = fmaxf(ma, s_reduce[r * kWavesPerBlk + w]);
+        }
+        if (ma <= 1e-35f) {
+            scale_dn[r] = 0.0f;
+        } else if (ma > 1e16f) {
+            scale_dn[r] = 1e-23f;
+        } else if (ma < 1e-16f) {
+            scale_dn[r] = 1e23f;
+        } else {
+            scale_dn[r] = 1.0f;
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int r = 0; r < kR; ++r) {
+        const float * mp = m + (size_t)(r < rows ? r : 0) * R;
+        const float sd = scale_dn[r];
+        float ss = 0.0f;
+        if (sd > 0.0f) {
+            for (int c = tid; c < R; c += kThreads) {
+                const float v = mp[c];
+                if (isfinite(v)) {
+                    const float vs = v * sd;
+                    ss = fmaf(vs, vs, ss);
+                }
+            }
+        }
+        #pragma unroll
+        for (int off = MTP_DEV_WARP_SIZE / 2; off > 0; off >>= 1) {
+            ss += mtp_shfl_xor(ss, off);
+        }
+        if (lane == 0) {
+            s_reduce[r * kWavesPerBlk + wave] = ss;
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int r = 0; r < kR; ++r) {
+        float ss = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < kWavesPerBlk; ++w) {
+            ss += s_reduce[r * kWavesPerBlk + w];
+        }
+        if (scale_dn[r] == 0.0f || !isfinite(ss) || ss <= 0.0f) {
+            scale_dn[r] = 0.0f;
+            inv_clip[r] = 0.0f;
+            q_unit[r]   = 0.0f;
+        } else {
+            const float rms_s = sqrtf(fmaxf(ss / (float) R, 1e-30f));
+            inv_clip[r] = 4.0f / (3.0f * rms_s);
+            q_unit[r]   = (3.0f * rms_s) / (8.0f * scale_dn[r]);
+        }
+    }
+    __syncthreads();
+
+    const int total_wq = n_words * kR;
+    for (int t = tid; t < total_wq; t += kThreads) {
+        const int wi = t / kR;
+        const int r  = t % kR;
+        const float * mp = m + (size_t)(r < rows ? r : 0) * R + (wi << 5);
+        const float sd  = scale_dn[r];
+        const float inv = inv_clip[r];
+        uint32_t p0 = 0u, p1 = 0u, p2 = 0u;
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            const float vf = mp[i];
+            const float vn = isfinite(vf) ? (vf * sd) * inv : 0.0f;
+            int k = (int) floorf(vn + 4.0f);
+            k = (k < 0) ? 0 : ((k > 7) ? 7 : k);
+            const uint32_t bit = 1u << i;
+            if (k & 1) p0 |= bit;
+            if (k & 2) p1 |= bit;
+            if (k & 4) p2 |= bit;
+        }
+        const int base = (wi * kR + r) * kBits;
+        s_nxb[base + 0] = ~p0;
+        s_nxb[base + 1] = ~p1;
+        s_nxb[base + 2] = ~p2;
+    }
+    __syncthreads();
+
+    const uint32_t * hi_cnt_ptr = table + (size_t)(2 * n_words + 0) * V_pad;
+    const float    * scale_ptr  = reinterpret_cast<const float *>(table + (size_t)(2 * n_words + 1) * V_pad);
+    const float    * bias_ptr   = reinterpret_cast<const float *>(table + (size_t)(2 * n_words + 2) * V_pad);
+    const int num_chunks = (V_pad + kRowsPerBlk - 1) / kRowsPerBlk;
+
+    for (int chunk = blockIdx.x; chunk < num_chunks; chunk += gridDim.x) {
+        const int wave_global = chunk * kWavesPerBlk + wave;
+        if (wave_global >= n_waves) {
+            continue;
+        }
+        const int sbase = wave_global * MTP_ROWS_PER_WAVE + lane * kRowsPerThr;
+
+        int acc[kRowsPerThr][kR];
+        #pragma unroll
+        for (int u = 0; u < kRowsPerThr; ++u) {
+            #pragma unroll
+            for (int r = 0; r < kR; ++r) {
+                acc[u][r] = 0;
+            }
+        }
+
+        #pragma unroll 1
+        for (int wi = 0; wi < n_words; ++wi) {
+            const size_t soff = (size_t) wi * V_pad;
+            const size_t hoff = (size_t)(n_words + wi) * V_pad;
+            uint32_t sreg[kRowsPerThr];
+            uint32_t hreg[kRowsPerThr];
+            #pragma unroll
+            for (int u = 0; u < kRowsPerThr; u += 4) {
+                const uint4 ps = *reinterpret_cast<const uint4 *>(table + soff + sbase + u);
+                const uint4 ph = *reinterpret_cast<const uint4 *>(table + hoff + sbase + u);
+                sreg[u + 0] = ps.x; sreg[u + 1] = ps.y; sreg[u + 2] = ps.z; sreg[u + 3] = ps.w;
+                hreg[u + 0] = ph.x; hreg[u + 1] = ph.y; hreg[u + 2] = ph.z; hreg[u + 3] = ph.w;
+            }
+            #pragma unroll
+            for (int r = 0; r < kR; ++r) {
+                const int base = (wi * kR + r) * kBits;
+                const uint32_t nxb0 = s_nxb[base + 0];
+                const uint32_t nxb1 = s_nxb[base + 1];
+                const uint32_t nxb2 = s_nxb[base + 2];
+                #pragma unroll
+                for (int u = 0; u < kRowsPerThr; ++u) {
+                    const uint32_t wd = sreg[u];
+                    const uint32_t wh = hreg[u];
+                    const uint32_t a0 = wd ^ nxb0;
+                    const uint32_t a1 = wd ^ nxb1;
+                    const uint32_t a2 = wd ^ nxb2;
+                    acc[u][r] += __popc(a0) + (__popc(a1) << 1) + (__popc(a2) << 2)
+                               + ((__popc(a0 & wh) + (__popc(a1 & wh) << 1) + (__popc(a2 & wh) << 2)) << 1);
+                }
+            }
+        }
+
+        int   hi_bias[kRowsPerThr];
+        float sc[kRowsPerThr];
+        float bv_row[kRowsPerThr];
+        int   orig[kRowsPerThr];
+        #pragma unroll
+        for (int u = 0; u < kRowsPerThr; u += 4) {
+            const uint4  hc4 = *reinterpret_cast<const uint4  *>(hi_cnt_ptr + sbase + u);
+            const float4 sc4 = *reinterpret_cast<const float4 *>(scale_ptr  + sbase + u);
+            const float4 b4  = *reinterpret_cast<const float4 *>(bias_ptr   + sbase + u);
+            hi_bias[u + 0] = 7 * (R + 2 * (int) hc4.x);
+            hi_bias[u + 1] = 7 * (R + 2 * (int) hc4.y);
+            hi_bias[u + 2] = 7 * (R + 2 * (int) hc4.z);
+            hi_bias[u + 3] = 7 * (R + 2 * (int) hc4.w);
+            sc[u + 0] = sc4.x; sc[u + 1] = sc4.y; sc[u + 2] = sc4.z; sc[u + 3] = sc4.w;
+            bv_row[u + 0] = b4.x; bv_row[u + 1] = b4.y; bv_row[u + 2] = b4.z; bv_row[u + 3] = b4.w;
+        }
+        #pragma unroll
+        for (int u = 0; u < kRowsPerThr; ++u) {
+            const int slot = sbase + u;
+            orig[u] = (slot & 255) * n_waves + wave_global;
+        }
+
+        #pragma unroll
+        for (int r = 0; r < kR; ++r) {
+            if (r >= rows) {
+                break;
+            }
+            const float qu = q_unit[r];
+            const half * bp = approx_base + (size_t) r * V_pad + sbase;
+            float vals[kRowsPerThr];
+            int   cur_id[kRowsPerThr];
+            #pragma unroll
+            for (int u = 0; u < kRowsPerThr; u += 4) {
+                const uint2 h4 = *reinterpret_cast<const uint2 *>(bp + u);
+                const float2 f0 = __half22float2(*reinterpret_cast<const half2 *>(&h4.x));
+                const float2 f1 = __half22float2(*reinterpret_cast<const half2 *>(&h4.y));
+                const float bf[4] = { f0.x, f0.y, f1.x, f1.y };
+                #pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const int idx = u + s;
+                    if (orig[idx] < V_limit) {
+                        const float ms = sc[idx] * qu * (float)(2 * acc[idx][r] - hi_bias[idx]);
+                        const float v  = bf[s] + bv_row[idx] + ms;
+                        vals[idx]   = isnan(v) ? -INFINITY : v;
+                        cur_id[idx] = orig[idx];
+                    } else {
+                        vals[idx]   = -INFINITY;
+                        cur_id[idx] = 0x7fffffff;
+                    }
+                }
+            }
+
+            #pragma unroll
+            for (int round = 0; round < kPerWave; ++round) {
+                float bv = vals[0];
+                int   bi = cur_id[0];
+                #pragma unroll
+                for (int u = 1; u < kRowsPerThr; ++u) {
+                    if (vals[u] > bv || (vals[u] == bv && cur_id[u] < bi)) {
+                        bv = vals[u];
+                        bi = cur_id[u];
+                    }
+                }
+                #pragma unroll
+                for (int off = MTP_DEV_WARP_SIZE / 2; off > 0; off >>= 1) {
+                    const float ov = mtp_shfl_xor(bv, off);
+                    const int   oi = mtp_shfl_xor(bi, off);
+                    if (ov > bv || (ov == bv && oi < bi)) {
+                        bv = ov;
+                        bi = oi;
+                    }
+                }
+                if (lane == 0) {
+                    const int fallback = (wave_global < V_limit) ? wave_global : 0;
+                    ids[(size_t) r * ld_ids + wave_global * kPerWave + round] = (bi < V_limit) ? bi : fallback;
+                }
+                if constexpr (kPerWave > 1) {
+                    #pragma unroll
+                    for (int u = 0; u < kRowsPerThr; ++u) {
+                        if (cur_id[u] == bi) {
+                            vals[u]   = -INFINITY;
+                            cur_id[u] = 0x7fffffff;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <int kR, int kPerWave>
+static void dispatch_dspark_joint_words(
+        cudaStream_t stream, int grid,
+        const uint32_t * table, int V_limit, int R, int n_waves, int V_pad,
+        const float * m, const half * approx_base, int rows, int32_t * ids, int ld_ids) {
+    const int n_words = R / 32;
+    if (n_words == 8) {
+        dspark_joint_shortlist_kernel<kR, kPerWave, 8><<<grid, 256, 0, stream>>>(
+            table, V_limit, R, n_waves, V_pad, m, approx_base, rows, ids, ld_ids);
+    } else {
+        dspark_joint_shortlist_kernel<kR, kPerWave, 0><<<grid, 256, 0, stream>>>(
+            table, V_limit, R, n_waves, V_pad, m, approx_base, rows, ids, ld_ids);
+    }
+}
+
+template <int kPerWave>
+static void dispatch_dspark_joint_rows(
+        cudaStream_t stream, int grid,
+        const uint32_t * table, int V_limit, int R, int n_waves, int V_pad,
+        const float * m, const half * approx_base, int N, int32_t * ids, int ld_ids) {
+    for (int q0 = 0; q0 < N; q0 += 8) {
+        const int rows = std::min(8, N - q0);
+        const float * mq = m           + (size_t) q0 * R;
+        const half  * bq = approx_base + (size_t) q0 * V_pad;
+        int32_t     * iq = ids         + (size_t) q0 * ld_ids;
+        if (rows == 1) {
+            dispatch_dspark_joint_words<1, kPerWave>(stream, grid, table, V_limit, R, n_waves, V_pad, mq, bq, rows, iq, ld_ids);
+        } else if (rows == 2) {
+            dispatch_dspark_joint_words<2, kPerWave>(stream, grid, table, V_limit, R, n_waves, V_pad, mq, bq, rows, iq, ld_ids);
+        } else if (rows <= 4) {
+            dispatch_dspark_joint_words<4, kPerWave>(stream, grid, table, V_limit, R, n_waves, V_pad, mq, bq, rows, iq, ld_ids);
+        } else {
+            dispatch_dspark_joint_words<8, kPerWave>(stream, grid, table, V_limit, R, n_waves, V_pad, mq, bq, rows, iq, ld_ids);
+        }
+    }
+}
+
+bool ggml_cuda_internal_dspark_joint_shortlist_supported(const ggml_tensor * op) {
+    const ggml_tensor * table = op->src[0];
+    const ggml_tensor * m     = op->src[1];
+    const ggml_tensor * base  = op->src[2];
+    if (table == nullptr || m == nullptr || base == nullptr) {
+        return false;
+    }
+    if (table->type != GGML_TYPE_I32 || m->type != GGML_TYPE_F32 ||
+        base->type != GGML_TYPE_F16 || op->type != GGML_TYPE_I32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(table) || !ggml_is_contiguous(m) ||
+        !ggml_is_contiguous(base) || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    if ((table->view_offs % 16) != 0 || (m->view_offs % 4) != 0 ||
+        (base->view_offs % 8) != 0 || (op->view_offs % 4) != 0) {
+        return false;
+    }
+    if (ggml_n_dims(table) != 2 || ggml_n_dims(m) > 2 || ggml_n_dims(base) > 2 ||
+        op->ne[2] != 1 || op->ne[3] != 1) {
+        return false;
+    }
+    const int32_t V_limit    = op->op_params[GGML_INTERNAL_OP_PARAMS + 0];
+    const int32_t k_per_wave = op->op_params[GGML_INTERNAL_OP_PARAMS + 1];
+    const int64_t R          = m->ne[0];
+    const int64_t N          = m->ne[1];
+    const int64_t V_pad      = table->ne[0];
+    if (V_pad < MTP_ROWS_PER_WAVE || V_pad > INT32_MAX - 2048 || (V_pad % MTP_ROWS_PER_WAVE != 0) ||
+        V_limit < MTP_ROWS_PER_WAVE || V_limit > V_pad) {
+        return false;
+    }
+    if (R < 32 || R > DSPARK_MAX_MARKOV_R || (R % 32 != 0)) {
+        return false;
+    }
+    if (N < 1 || N > 65535) {
+        return false;
+    }
+    const int64_t n_waves = V_pad / MTP_ROWS_PER_WAVE;
+    return (k_per_wave == 1 || k_per_wave == 2) &&
+           V_limit >= n_waves * k_per_wave &&
+           table->ne[1] == 2 * (R / 32) + 3 &&
+           base->ne[0] == V_pad && base->ne[1] == N &&
+           op->ne[0] == n_waves * k_per_wave && op->ne[1] == N;
+}
+
+void ggml_cuda_internal_dspark_joint_shortlist(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * table = dst->src[0];
+    const ggml_tensor * m     = dst->src[1];
+    const ggml_tensor * base  = dst->src[2];
+    const int V_limit    = dst->op_params[GGML_INTERNAL_OP_PARAMS + 0];
+    const int k_per_wave = dst->op_params[GGML_INTERNAL_OP_PARAMS + 1];
+    const int R          = (int) m->ne[0];
+    const int N          = (int) m->ne[1];
+    const int V_pad      = (int) table->ne[0];
+    const int n_waves    = V_pad / MTP_ROWS_PER_WAVE;
+    const int M          = n_waves * k_per_wave;
+
+    const int warp_size    = ggml_cuda_info().devices[ctx.device].warp_size;
+    const int rows_per_blk = (256 / warp_size) * MTP_ROWS_PER_WAVE;
+    const int grid         = (V_pad + rows_per_blk - 1) / rows_per_blk;
+
+    if (k_per_wave == 1) {
+        dispatch_dspark_joint_rows<1>(ctx.stream(), grid, (const uint32_t *) table->data,
+                                      V_limit, R, n_waves, V_pad,
+                                      (const float *) m->data, (const half *) base->data, N,
+                                      (int32_t *) dst->data, M);
+    } else {
+        dispatch_dspark_joint_rows<2>(ctx.stream(), grid, (const uint32_t *) table->data,
+                                      V_limit, R, n_waves, V_pad,
+                                      (const float *) m->data, (const half *) base->data, N,
+                                      (int32_t *) dst->data, M);
+    }
     CUDA_CHECK(cudaGetLastError());
 }

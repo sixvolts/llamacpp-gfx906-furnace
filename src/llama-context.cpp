@@ -1780,6 +1780,9 @@ void llama_context::mtp_sign_table_init() {
     mtp_sign_table = nullptr;
     buf_mtp_sign.reset();
     ctx_mtp_sign.reset();
+    dspark_markov_sign_table = nullptr;
+    buf_dspark_markov.reset();
+    ctx_dspark_markov.reset();
 
     if (model.no_alloc() || cparams.embeddings) {
         return;
@@ -1787,8 +1790,10 @@ void llama_context::mtp_sign_table_init() {
 
     const bool is_mtp    = (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP);
     const auto df_var    = llama_model_dflash_variant(&model);
+    const bool is_dspark = (df_var == LLAMA_DFLASH_VARIANT_DSPARK);
     const bool is_dflash = (df_var == LLAMA_DFLASH_VARIANT_DFLASH ||
-                            df_var == LLAMA_DFLASH_VARIANT_DFLASH2);
+                            df_var == LLAMA_DFLASH_VARIANT_DFLASH2 ||
+                            is_dspark);
     if (!is_mtp && !is_dflash) {
         return;
     }
@@ -1800,6 +1805,16 @@ void llama_context::mtp_sign_table_init() {
     if (is_dflash) {
         const char * env_dflash_disable = std::getenv("LLAMA_DFLASH_SIGN_SHORTLIST");
         if (env_dflash_disable != nullptr && std::strcmp(env_dflash_disable, "0") == 0) {
+            return;
+        }
+    }
+    if (is_dspark) {
+        const char * env_dspark_disable = std::getenv("LLAMA_DSPARK_SIGN_SHORTLIST");
+        if (env_dspark_disable != nullptr && std::strcmp(env_dspark_disable, "0") == 0) {
+            return;
+        }
+        if (model.dspark_markov_w2 == nullptr || model.dspark_markov_w2_s != nullptr ||
+            model.dspark_conf_proj != nullptr) {
             return;
         }
     }
@@ -1871,12 +1886,66 @@ void llama_context::mtp_sign_table_init() {
         return;
     }
 
+    ggml_context_ptr mtmp_ctx;
+    ggml_tensor * mbuild_op = nullptr;
+    int64_t m_rows = 0;
+
+    if (is_dspark) {
+        ggml_tensor * w_m2 = model.dspark_markov_w2;
+        ggml_tensor * b_m2 = model.dspark_markov_w2_b;
+
+        if (w_m2 == nullptr || w_m2->data == nullptr || w_m2->buffer == nullptr ||
+            w_m2->view_src != nullptr || !ggml_is_contiguous(w_m2) || ggml_n_dims(w_m2) != 2) {
+            return;
+        }
+        if (w_m2->type != GGML_TYPE_BF16 && w_m2->type != GGML_TYPE_F16 && w_m2->type != GGML_TYPE_Q8_0) {
+            return;
+        }
+        const int64_t R    = w_m2->ne[0];
+        const int64_t V_m2 = w_m2->ne[1];
+        if (R < 32 || R > 1024 || (R % 32 != 0) || V_m2 < 256 || V_m2 < n_waves * 2 || V_m2 > V) {
+            return;
+        }
+        ggml_backend_buffer_type_t m2_buft = ggml_backend_buffer_get_type(w_m2->buffer);
+        if (!ggml_backend_dev_supports_buft(dev, m2_buft) || ggml_backend_buft_get_device(m2_buft) != dev) {
+            return;
+        }
+        if (b_m2 != nullptr) {
+            if (b_m2->data == nullptr || b_m2->buffer == nullptr || b_m2->view_src != nullptr ||
+                b_m2->type != GGML_TYPE_F32 || !ggml_is_contiguous(b_m2) ||
+                ggml_n_dims(b_m2) != 1 || b_m2->ne[0] != V_m2) {
+                return;
+            }
+            ggml_backend_buffer_type_t b2_buft = ggml_backend_buffer_get_type(b_m2->buffer);
+            if (!ggml_backend_dev_supports_buft(dev, b2_buft) || ggml_backend_buft_get_device(b2_buft) != dev) {
+                return;
+            }
+        }
+
+        m_rows = 2 * (R / 32) + 3;
+        mtmp_ctx.reset(ggml_init(tmp_params));
+        if (!mtmp_ctx) {
+            return;
+        }
+        ggml_tensor * m_args[2] = { w_m2, b_m2 };
+        const int n_m_args = b_m2 != nullptr ? 2 : 1;
+        mbuild_op = ggml_custom_4d(
+            mtmp_ctx.get(), GGML_TYPE_I32, V_pad, m_rows, 1, 1,
+            m_args, n_m_args, nullptr, 1, const_cast<char *>("ggml_internal_dspark_markov_build"));
+        if (!ggml_backend_dev_supports_op(dev, mbuild_op)) {
+            return;
+        }
+    }
+
     ggml_init_params tbl_params = {
         /*.mem_size   =*/ ggml_tensor_overhead() * 2,
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
     ctx_mtp_sign.reset(ggml_init(tbl_params));
+    if (!ctx_mtp_sign) {
+        return;
+    }
     mtp_sign_table = ggml_new_tensor_2d(ctx_mtp_sign.get(), GGML_TYPE_I32, V_pad, n_words + 1);
     ggml_set_name(mtp_sign_table, "mtp_sign_table");
 
@@ -1914,6 +1983,57 @@ void llama_context::mtp_sign_table_init() {
             (double) ggml_nbytes(mtp_sign_table) / (1024.0 * 1024.0),
             ggml_backend_dev_name(dev),
             (double) (t1 - t0) / 1000.0);
+
+    if (is_dspark) {
+        auto drop_both = [&]() {
+            mtp_sign_table = nullptr;
+            buf_mtp_sign.reset();
+            ctx_mtp_sign.reset();
+            dspark_markov_sign_table = nullptr;
+            buf_dspark_markov.reset();
+            ctx_dspark_markov.reset();
+        };
+
+        ctx_dspark_markov.reset(ggml_init(tbl_params));
+        if (!ctx_dspark_markov) {
+            drop_both();
+            return;
+        }
+        dspark_markov_sign_table = ggml_new_tensor_2d(ctx_dspark_markov.get(), GGML_TYPE_I32, V_pad, m_rows);
+        ggml_set_name(dspark_markov_sign_table, "dspark_markov_sign_table");
+
+        buf_dspark_markov.reset(ggml_backend_alloc_ctx_tensors_from_buft(
+            ctx_dspark_markov.get(), ggml_backend_dev_buffer_type(dev)));
+        if (!buf_dspark_markov) {
+            LLAMA_LOG_WARN("%s: cannot allocate DSpark markov shortlist table (%.1f MiB), falling back to full head\n",
+                    __func__, (double) ggml_nbytes(dspark_markov_sign_table) / (1024.0 * 1024.0));
+            drop_both();
+            return;
+        }
+
+        mbuild_op->data   = dspark_markov_sign_table->data;
+        mbuild_op->buffer = dspark_markov_sign_table->buffer;
+        ggml_cgraph * mgf = ggml_new_graph(mtmp_ctx.get());
+        ggml_build_forward_expand(mgf, mbuild_op);
+
+        const int64_t mt0 = ggml_time_us();
+        const ggml_status mst = ggml_backend_graph_compute(backend, mgf);
+        ggml_backend_synchronize(backend);
+        const int64_t mt1 = ggml_time_us();
+
+        if (mst != GGML_STATUS_SUCCESS) {
+            LLAMA_LOG_WARN("%s: failed to build DSpark markov shortlist table (status=%d), falling back to full head\n",
+                    __func__, (int) mst);
+            drop_both();
+            return;
+        }
+
+        LLAMA_LOG_INFO("%s: built DSpark 2-bit markov shortlist table [%" PRId64 ", %" PRId64 "] (%.1f MiB) on %s in %.2f ms\n",
+                __func__, V_pad, m_rows,
+                (double) ggml_nbytes(dspark_markov_sign_table) / (1024.0 * 1024.0),
+                ggml_backend_dev_name(dev),
+                (double) (mt1 - mt0) / 1000.0);
+    }
 }
 
 bool llama_context::set_embeddings_nextn_dev(bool value) {
@@ -3474,6 +3594,7 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.mtp_sign_table =*/ mtp_sign_table,
+        /*.dspark_markov_sign_table =*/ dspark_markov_sign_table,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),

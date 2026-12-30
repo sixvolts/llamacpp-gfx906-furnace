@@ -562,6 +562,11 @@ private:
     ggml_backend_buffer_ptr buf_mtp_sign;
     ggml_tensor *           mtp_sign_table = nullptr;
 
+    // DSpark 2-bit Markov shortlist table on same device: I32 [V_pad, 2*(R/32) + 3]
+    ggml_context_ptr        ctx_dspark_markov;
+    ggml_backend_buffer_ptr buf_dspark_markov;
+    ggml_tensor *           dspark_markov_sign_table = nullptr;
+
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
 

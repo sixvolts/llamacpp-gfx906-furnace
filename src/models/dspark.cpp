@@ -332,6 +332,164 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
     const float softcap = softcap_after_bias ? g.hparams.f_final_logit_softcapping : 0.0f;
 
+    // Joint bitwise shortlist fast path (1-bit output.weight + 2-bit markov_w2 + pre-permuted bias)
+    // Unwrapping res->t_logits guarantees h_base is the exact post-output_norm input to lm_w and
+    // rejects graphs where pre-bias softcap, logit_scale, w_scale, or LoRA transforms were applied.
+    ggml_tensor * base_mm   = g.unwrap_dspark_base_mul_mat(base, n_vocab);
+    ggml_tensor * lm_w      = base_mm != nullptr ? base_mm->src[0] : nullptr;
+    ggml_tensor * h_base    = base_mm != nullptr ? base_mm->src[1] : nullptr;
+    const int32_t k_sl      = g.dspark_shortlist_top_k();
+    const int32_t k_step    = (rnn_state && draws) ? (int32_t) n_cand : k_sl;
+    const int64_t n_draft   = block_drafts - i_draft_beg;
+    const int64_t n_waves   = lm_w != nullptr ? (lm_w->ne[1] + 255) / 256 : 0;
+    const int64_t V_pad     = n_waves * 256;
+    const bool no_lora_or_hdmd =
+        (g.loras == nullptr || g.loras->empty()) &&
+        g.hdmd == nullptr &&
+        lm_w != nullptr && model.get_w_scale(lm_w) == nullptr && model.get_w_scale(w2) == nullptr;
+    const bool use_shortlist =
+        k_sl > 0 &&
+        g.mtp_sign_table != nullptr && g.dspark_markov_sign_table != nullptr &&
+        (!rnn_state || !draws || k_sl <= n_cand) &&
+        !has_conf && !model.d2t && model.dspark_markov_w2_s == nullptr &&
+        no_lora_or_hdmd &&
+        lm_w->view_src == nullptr && ggml_is_contiguous(lm_w) && ggml_n_dims(lm_w) == 2 &&
+        (lm_w->ne[0] % 32) == 0 &&
+        w2->view_src == nullptr && ggml_is_contiguous(w2) && ggml_n_dims(w2) == 2 &&
+        (w2->ne[0] % 32) == 0 &&
+        h_base != nullptr && h_base->type == GGML_TYPE_F32 && ggml_n_dims(h_base) <= 2 &&
+        h_base->ne[0] == lm_w->ne[0] && h_base->ne[1] == n_tok &&
+        n_draft >= 1 && n_blocks >= 1 && n_blocks <= 65535 && n_draft * n_blocks <= 65535 &&
+        w2->ne[1] == n_vocab && n_vocab <= lm_w->ne[1] && n_vocab >= 256 &&
+        n_vocab >= n_waves * 2 && n_waves >= k_step &&
+        g.mtp_sign_table->ne[0] == V_pad && g.mtp_sign_table->ne[1] == (lm_w->ne[0] / 32) + 1 &&
+        g.dspark_markov_sign_table->ne[0] == V_pad && g.dspark_markov_sign_table->ne[1] == 2 * (w2->ne[0] / 32) + 3;
+
+    if (use_shortlist) {
+        const int64_t K = lm_w->ne[0];
+        ggml_tensor * h_pos = nullptr;
+        if (n_blocks == 1) {
+            h_pos = ggml_view_2d(ctx0, h_base, K, n_draft, h_base->nb[1],
+                    (size_t) i_draft_beg * h_base->nb[1]);
+        } else {
+            ggml_tensor * h_blk = ggml_view_3d(ctx0, h_base, K, n_draft, n_blocks,
+                    h_base->nb[1], (size_t) block_drafts * h_base->nb[1],
+                    (size_t) i_draft_beg * h_base->nb[1]);
+            h_pos = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, h_blk, 0, 2, 1, 3)),
+                    K, n_blocks * n_draft);
+        }
+
+        ggml_tensor * approx_base = g.build_mtp_sign_scores(h_pos); // F16 [V_pad, n_blocks * n_draft]
+
+        ggml_tensor * cat_sl_logits = nullptr;
+        ggml_tensor * cat_sl_ids    = nullptr;
+        ggml_tensor * cat_draw      = nullptr;
+
+        if (!sample_from_anchor) {
+            cat_sl_logits = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, k_sl, n_blocks), 0.0f);
+            cat_sl_ids    = ggml_cast(ctx0, cat_sl_logits, GGML_TYPE_I32);
+            if (rnn_state && draws) {
+                cat_draw = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_blocks), 0.0f);
+            }
+        }
+
+        ggml_tensor * state = nullptr;
+
+        for (int64_t i = i_draft_beg; i < block_drafts; ++i) {
+            ggml_tensor * w1_prev = ggml_get_rows(ctx0, w1, prev); // [R, n_blocks]
+            ggml_tensor * markov  = w1_prev;
+
+            if (is_rnn) {
+                const int64_t rank = w1_prev->ne[0];
+                if (state == nullptr) {
+                    state = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, rank, n_blocks), 0.0f);
+                }
+
+                ggml_tensor * hidden_i = ggml_view_2d(ctx0, hidden, hidden->ne[0], n_blocks,
+                        (size_t) block_drafts * hidden->nb[1], i * hidden->nb[1]);
+                ggml_tensor * joint = ggml_concat(ctx0, ggml_concat(ctx0, state, w1_prev, 0), ggml_cont(ctx0, hidden_i), 0);
+                if (f_rnn) {
+                    joint = ggml_concat(ctx0, joint, f_rnn, 0);
+                }
+                joint = ggml_add(ctx0, ggml_mul_mat(ctx0, model.dspark_joint_proj, joint), model.dspark_joint_proj_b);
+
+                const auto chunk = [&](int64_t k) {
+                    return ggml_cont(ctx0, ggml_view_2d(ctx0, joint, rank, n_blocks, joint->nb[1],
+                            k * rank * ggml_element_size(joint)));
+                };
+                ggml_tensor * gate = ggml_sigmoid(ctx0, chunk(0));
+                ggml_tensor * cand = ggml_tanh(ctx0, chunk(1));
+
+                state  = ggml_add(ctx0, cand, ggml_mul(ctx0, gate, ggml_sub(ctx0, state, cand)));
+                markov = ggml_tanh(ctx0, chunk(2));
+            }
+
+            const int64_t di = i - i_draft_beg;
+            ggml_tensor * h_i = ggml_view_2d(ctx0, h_pos, K, n_blocks, h_pos->nb[1],
+                    (size_t) di * n_blocks * h_pos->nb[1]);
+            ggml_tensor * approx_i = ggml_view_2d(ctx0, approx_base, V_pad, n_blocks, approx_base->nb[1],
+                    (size_t) di * n_blocks * approx_base->nb[1]);
+
+            const auto [packed_i, ids_i] = g.build_dspark_joint_topk(
+                    lm_w, h_i, w2, model.dspark_markov_w2_b, markov, approx_i, softcap, k_step, n_vocab);
+
+            ggml_tensor * sl_l_i = ggml_cont_2d(ctx0,
+                    ggml_view_2d(ctx0, packed_i, k_sl, n_blocks, packed_i->nb[1], 0), k_sl, n_blocks);
+            ggml_tensor * sl_id_i = (k_sl == k_step) ? ids_i :
+                    ggml_cont_2d(ctx0, ggml_view_2d(ctx0, ids_i, k_sl, n_blocks, ids_i->nb[1], 0), k_sl, n_blocks);
+            cat_sl_logits = cat_sl_logits ? ggml_concat(ctx0, cat_sl_logits, sl_l_i,  1) : sl_l_i;
+            cat_sl_ids    = cat_sl_ids    ? ggml_concat(ctx0, cat_sl_ids,    sl_id_i, 1) : sl_id_i;
+
+            if (rnn_state && draws) {
+                // packed_i / ids_i are already sorted descending over the top n_cand exact shortlist logits
+                ggml_tensor * vals   = ggml_cont_2d(ctx0,
+                        ggml_view_2d(ctx0, packed_i, n_cand, n_blocks, packed_i->nb[1], 0), n_cand, n_blocks);
+                ggml_tensor * probs  = ggml_soft_max(ctx0, ggml_mul(ctx0, vals, inv_temp));
+                ggml_tensor * n_over = ggml_sum_rows(ctx0, ggml_step(ctx0, ggml_sub(ctx0, ggml_cumsum(ctx0, probs), state_rows(1, 0, i))));
+                ggml_tensor * idx    = ggml_cast(ctx0, ggml_scale_bias(ctx0, ggml_clamp(ctx0, n_over, 1.0f, (float) n_cand), -1.0f, (float) n_cand), GGML_TYPE_I32);
+
+                ggml_tensor * ids_f  = ggml_cast(ctx0, ids_i, GGML_TYPE_F32);
+                ggml_tensor * drawn  = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, ids_f, 1, n_cand, n_blocks), idx), 1, n_blocks);
+                ggml_tensor * argmax = ggml_cont_2d(ctx0, ggml_view_2d(ctx0, ids_f, 1, n_blocks, ids_f->nb[1], 0), 1, n_blocks);
+
+                ggml_tensor * tok = ggml_add(ctx0, drawn, ggml_mul(ctx0, is_greedy, ggml_sub(ctx0, argmax, drawn)));
+                prev = ggml_cast(ctx0, ggml_reshape_1d(ctx0, tok, n_blocks), GGML_TYPE_I32);
+
+                ggml_tensor * k_col = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_blocks), (float) n_cand);
+                ggml_tensor * row   = ggml_concat(ctx0, ggml_concat(ctx0, ggml_concat(ctx0, tok, k_col, 0), ids_f, 0), probs, 0);
+                ggml_tensor * packed_draw = ggml_pad(ctx0, row, n_embd - row->ne[0], 0, 0, 0);
+                cat_draw = cat_draw ? ggml_concat(ctx0, cat_draw, packed_draw, 1) : packed_draw;
+            } else if (i + 1 < block_drafts) {
+                prev = (k_step == 1)
+                    ? ggml_reshape_1d(ctx0, ids_i, n_blocks)
+                    : ggml_cont_1d(ctx0, ggml_view_2d(ctx0, ids_i, 1, n_blocks, ids_i->nb[1], 0), n_blocks);
+            }
+        }
+
+        if (cat_draw) {
+            ggml_tensor * out_draws = cat_draw;
+            if (n_blocks > 1) {
+                out_draws = ggml_reshape_3d(ctx0, cat_draw, n_embd, n_blocks, block_drafts);
+                out_draws = ggml_cont(ctx0, ggml_permute(ctx0, out_draws, 0, 2, 1, 3));
+            }
+            res->t_h_nextn = ggml_reshape_2d(ctx0, out_draws, n_embd, n_tok);
+            ggml_build_forward_expand(g.gf, res->t_h_nextn);
+        }
+
+        ggml_tensor * sl_logits = cat_sl_logits;
+        ggml_tensor * sl_ids    = cat_sl_ids;
+        if (n_blocks > 1) {
+            sl_logits = ggml_cont(ctx0, ggml_permute(ctx0,
+                    ggml_reshape_3d(ctx0, cat_sl_logits, k_sl, n_blocks, block_drafts), 0, 2, 1, 3));
+            sl_ids    = ggml_cont(ctx0, ggml_permute(ctx0,
+                    ggml_reshape_3d(ctx0, cat_sl_ids,    k_sl, n_blocks, block_drafts), 0, 2, 1, 3));
+        }
+        res->t_shortlist_logits = ggml_reshape_2d(ctx0, sl_logits, k_sl, n_tok);
+        res->t_shortlist_ids    = ggml_reshape_2d(ctx0, sl_ids,    k_sl, n_tok);
+        res->t_logits = nullptr;
+        return;
+    }
+
     ggml_tensor * cat      = nullptr;
     ggml_tensor * cat_conf = nullptr;
     ggml_tensor * cat_draw = nullptr;

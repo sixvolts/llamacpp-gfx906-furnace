@@ -885,7 +885,8 @@ struct llm_graph_params {
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
-    ggml_tensor * mtp_sign_table = nullptr; // MTP 1-bit sign shortlist table (read)
+    ggml_tensor * mtp_sign_table           = nullptr; // MTP 1-bit sign shortlist table (read)
+    ggml_tensor * dspark_markov_sign_table = nullptr; // DSpark 2-bit markov shortlist table (read)
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -963,6 +964,7 @@ struct llm_graph_params {
             // check that the outputs are the same for all samplers
             for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
                 if (ubatch.output[i]    != other.ubatch.output[i] ||
+                    ubatch.n_seq_id[i]  != other.ubatch.n_seq_id[i] ||
                     ubatch.seq_id[i][0] != other.ubatch.seq_id[i][0]) {
                     return false;
                 }
@@ -984,6 +986,7 @@ struct llm_graph_params {
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
             mtp_sign_table == other.mtp_sign_table &&
+            dspark_markov_sign_table == other.dspark_markov_sign_table &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1049,7 +1052,9 @@ public:
     ggml_tensor * t_logits      = nullptr;
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
-    ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_h_nextn          = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_shortlist_logits = nullptr; // [k_top, n_tokens] pre-selected shortlist top-k logits
+    ggml_tensor * t_shortlist_ids    = nullptr; // [k_top, n_tokens] pre-selected shortlist top-k vocab ids
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1164,6 +1169,7 @@ struct llm_graph_context {
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
     ggml_tensor * mtp_sign_table;
+    ggml_tensor * dspark_markov_sign_table;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1603,6 +1609,20 @@ struct llm_graph_context {
             int64_t       n_vocab_limit = 0) const;
     int32_t mtp_shortlist_top_k() const;
     void    build_sampling_mtp_shortlist(int32_t k_top) const;
+
+    int32_t dspark_shortlist_top_k() const;
+    ggml_tensor * unwrap_dspark_base_mul_mat(ggml_tensor * t, int64_t n_vocab) const;
+    ggml_tensor * build_mtp_sign_scores(ggml_tensor * x) const;
+    std::pair<ggml_tensor *, ggml_tensor *> build_dspark_joint_topk(
+            ggml_tensor * lm_w,
+            ggml_tensor * h_i,
+            ggml_tensor * w2,
+            ggml_tensor * b2,
+            ggml_tensor * markov,
+            ggml_tensor * approx_base_i,
+            float         softcap,
+            int32_t       k_top,
+            int64_t       n_vocab_limit) const;
 
     // write enabled layer inputs into layer_inp_dev at their batch rows
     void build_layer_inp_dev() const;
