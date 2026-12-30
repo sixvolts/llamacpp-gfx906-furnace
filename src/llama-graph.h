@@ -1595,7 +1595,12 @@ struct llm_graph_context {
 
     void build_sampling() const;
 
-    // MTP 1-bit sign-shortlist + exact Stage-2 rerank fast path for pure top-k draft samplers
+    // MTP/DFlash 1-bit sign-shortlist + exact Stage-2 rerank fast path for top-k draft heads
+    std::pair<ggml_tensor *, ggml_tensor *> build_shortlist_topk(
+            ggml_tensor * w,
+            ggml_tensor * x,
+            int32_t       k_top,
+            int64_t       n_vocab_limit = 0) const;
     int32_t mtp_shortlist_top_k() const;
     void    build_sampling_mtp_shortlist(int32_t k_top) const;
 

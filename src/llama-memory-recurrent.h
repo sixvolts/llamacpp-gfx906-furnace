@@ -131,6 +131,9 @@ public:
     std::vector<ggml_tensor *> spv_l;
     std::vector<ggml_tensor *> spgb_l;
 
+    // true if no layers - can happen if the layer filter removes all layers
+    bool is_empty() const;
+
 private:
     //const llama_model & model;
     const llama_hparams & hparams;
@@ -139,9 +142,6 @@ private:
 
     // ggml contexts for the RS cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
-
-    // true if no layers - can happen if the layer filter removes all layers
-    bool is_empty() const;
 
     size_t total_size() const;
 

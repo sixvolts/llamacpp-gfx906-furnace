@@ -1781,13 +1781,15 @@ void llama_context::mtp_sign_table_init() {
     buf_mtp_sign.reset();
     ctx_mtp_sign.reset();
 
-    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || model.no_alloc()) {
+    if (model.no_alloc() || cparams.embeddings) {
         return;
     }
-    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || model.output_s != nullptr || model.d2t != nullptr) {
-        return;
-    }
-    if (cparams.embeddings) {
+
+    const bool is_mtp    = (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP);
+    const auto df_var    = llama_model_dflash_variant(&model);
+    const bool is_dflash = (df_var == LLAMA_DFLASH_VARIANT_DFLASH ||
+                            df_var == LLAMA_DFLASH_VARIANT_DFLASH2);
+    if (!is_mtp && !is_dflash) {
         return;
     }
 
@@ -1795,22 +1797,49 @@ void llama_context::mtp_sign_table_init() {
     if (env_disable != nullptr && std::strcmp(env_disable, "0") == 0) {
         return;
     }
+    if (is_dflash) {
+        const char * env_dflash_disable = std::getenv("LLAMA_DFLASH_SIGN_SHORTLIST");
+        if (env_dflash_disable != nullptr && std::strcmp(env_dflash_disable, "0") == 0) {
+            return;
+        }
+    }
 
-    ggml_tensor * w_out = model.output;
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || model.d2t != nullptr) {
+        return;
+    }
+
+    ggml_tensor * w_out   = model.output;
+    ggml_tensor * w_out_s = model.output_s;
+    ggml_backend_dev_t dev = model.dev_output();
+
+    if (w_out == nullptr && is_dflash && cparams.ctx_other != nullptr) {
+        const llama_model & m_other = cparams.ctx_other->get_model();
+        if (m_other.split_mode() == LLAMA_SPLIT_MODE_TENSOR || m_other.output == nullptr) {
+            return;
+        }
+        w_out   = m_other.output;
+        w_out_s = m_other.output_s;
+        dev     = w_out->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w_out->buffer)) : nullptr;
+    }
+
+    if (w_out_s != nullptr) {
+        return;
+    }
     if (w_out == nullptr || w_out->data == nullptr || w_out->buffer == nullptr ||
         w_out->view_src != nullptr || !ggml_is_contiguous(w_out) || ggml_n_dims(w_out) != 2) {
         return;
     }
-    if (w_out->type != GGML_TYPE_Q6_K && w_out->type != GGML_TYPE_Q8_0) {
+    if (w_out->type != GGML_TYPE_Q4_K && w_out->type != GGML_TYPE_Q6_K && w_out->type != GGML_TYPE_Q8_0) {
         return;
     }
     const int64_t K = w_out->ne[0];
     const int64_t V = w_out->ne[1];
-    if (K < 32 || K > 65504 || (K % 32 != 0) || (w_out->type == GGML_TYPE_Q6_K && (K % 256 != 0)) || V < 32768) {
+    if (K < 32 || K > 8192 || (K % 32 != 0) ||
+        ((w_out->type == GGML_TYPE_Q4_K || w_out->type == GGML_TYPE_Q6_K) && (K % 256 != 0)) ||
+        V < 32768) {
         return;
     }
 
-    ggml_backend_dev_t dev = model.dev_output();
     ggml_backend_t backend = dev ? backend_from_dev(dev) : nullptr;
     if (backend == nullptr) {
         return;

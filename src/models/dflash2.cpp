@@ -138,10 +138,59 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const int64_t row_used   = top_k + top_k * top_k;
 
-    ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
-    ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+    bool want_raw_logits = false;
+    if (g.ubatch.output != nullptr) {
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            if (g.ubatch.output[i]) {
+                want_raw_logits = true;
+                break;
+            }
+        }
+    }
+
+    const auto [lm_w, lm_s] = llama_model_dflash::get_lm_head(g, model);
+    const int64_t n_vocab = (int64_t) model.vocab.n_tokens();
+    const int64_t n_waves = lm_w != nullptr ? (lm_w->ne[1] + 255) / 256 : 0;
+    const int64_t V_limit = (lm_w != nullptr && n_vocab > 0 && n_vocab < lm_w->ne[1]) ? n_vocab : (lm_w != nullptr ? lm_w->ne[1] : 0);
+    const bool use_shortlist =
+        !want_raw_logits &&
+        g.mtp_sign_table != nullptr &&
+        lm_w != nullptr && lm_s == nullptr && !model.d2t &&
+        lm_w->view_src == nullptr && ggml_is_contiguous(lm_w) && ggml_n_dims(lm_w) == 2 &&
+        res->t_embd != nullptr && res->t_embd->type == GGML_TYPE_F32 &&
+        ggml_n_dims(res->t_embd) <= 2 &&
+        res->t_embd->ne[0] == lm_w->ne[0] && res->t_embd->ne[1] == n_tokens &&
+        n_tokens >= 1 && n_tokens <= 65535 &&
+        V_limit >= 256 && V_limit >= n_waves * 2 &&
+        top_k >= 1 && top_k <= 64 &&
+        hparams.f_logit_scale >= 0.0f &&
+        g.mtp_sign_table->ne[0] == n_waves * 256 &&
+        g.mtp_sign_table->ne[1] == (lm_w->ne[0] / 32) + 1;
+
+    ggml_tensor * candidates = nullptr;
+    ggml_tensor * unary      = nullptr;
+    if (use_shortlist) {
+        const auto [packed_topk, ids_topk] = g.build_shortlist_topk(
+                lm_w, res->t_embd, (int32_t) top_k, (int64_t) model.vocab.n_tokens());
+        candidates = ids_topk;
+        unary = ggml_cont_2d(ctx0,
+                ggml_view_2d(ctx0, packed_topk, top_k, n_tokens, packed_topk->nb[1], 0),
+                top_k, n_tokens);
+        if (hparams.f_logit_scale != 0.0f) {
+            unary = ggml_scale(ctx0, unary, hparams.f_logit_scale);
+        }
+        if (hparams.f_final_logit_softcapping > 0.0f && !hparams.dflash_softcap_post) {
+            const float cap = hparams.f_final_logit_softcapping;
+            unary = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, unary, 1.0f / cap)), cap);
+        }
+        // DFlash2 consumes only the selector lattice in h_nextn; drop the unexpanded full-vocab LM head.
+        res->t_logits = nullptr;
+    } else {
+        candidates = ggml_top_k(ctx0, res->t_logits, top_k);
+        ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
+        unary = ggml_reshape_2d(ctx0,
+                ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+    }
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block

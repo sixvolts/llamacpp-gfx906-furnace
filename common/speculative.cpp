@@ -3606,6 +3606,11 @@ common_speculative_init_result::common_speculative_init_result(
     } else if (spec_mtp) {
         model_path = params.model.path;
 
+        if (cparams.n_seq_max > 1) {
+            // Multi-seq MTP catch-up batches have unequal per-slot lengths; unified KV keeps them in one ubatch.
+            cparams.kv_unified = true;
+        }
+
         LOG_INF("%s: creating MTP draft context against the target model '%s'\n", __func__, model_path.c_str());
 
         llama_context * ctx_dft = llama_init_from_model(model_tgt, cparams);
