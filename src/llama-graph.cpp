@@ -4752,28 +4752,26 @@ int32_t llm_graph_context::mtp_shortlist_top_k() const {
         return 0;
     }
 
-    int32_t k_common = 0;
-    for (const auto & [seq_id, sampler] : samplers) {
-        const int32_t k = llama_sampler_get_pure_top_k(sampler);
-        if (k <= 0 || k > 64) {
-            return 0;
-        }
-        if (k_common == 0) {
-            k_common = k;
-        } else if (k_common != k) {
-            return 0;
-        }
-        (void) seq_id;
-    }
-
+    int32_t  k_max  = 0;
     uint32_t n_rows = 0;
     if (ubatch.output != nullptr) {
         for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
             if (!ubatch.output[i]) {
                 continue;
             }
-            if (ubatch.n_seq_id[i] != 1 || samplers.find(ubatch.seq_id[i][0]) == samplers.end()) {
+            if (ubatch.n_seq_id[i] != 1) {
                 return 0;
+            }
+            const auto it = samplers.find(ubatch.seq_id[i][0]);
+            if (it == samplers.end()) {
+                return 0;
+            }
+            const int32_t k = llama_sampler_get_pure_top_k(it->second);
+            if (k <= 0 || k > 64) {
+                return 0;
+            }
+            if (k > k_max) {
+                k_max = k;
             }
             n_rows++;
         }
@@ -4781,21 +4779,36 @@ int32_t llm_graph_context::mtp_shortlist_top_k() const {
     if (n_rows > 65535 || (n_rows > 0 && x->ne[1] != (int64_t) n_rows)) {
         return 0;
     }
-    return k_common;
+    if (n_rows == 0) {
+        for (const auto & [seq_id, sampler] : samplers) {
+            const int32_t k = llama_sampler_get_pure_top_k(sampler);
+            if (k > 0 && k <= 64) {
+                return k;
+            }
+            (void) seq_id;
+        }
+        return 0;
+    }
+    return k_max;
 }
 
 void llm_graph_context::build_sampling_mtp_shortlist(int32_t k_top) const {
     auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
     res->add_input(std::move(inp_sampling));
 
-    uint32_t n_rows = 0;
+    std::vector<int32_t> row_k;
     if (ubatch.output != nullptr) {
         for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
             if (ubatch.output[i]) {
-                n_rows++;
+                const auto it = samplers.find(ubatch.seq_id[i][0]);
+                GGML_ASSERT(it != samplers.end());
+                const int32_t kr = llama_sampler_get_pure_top_k(it->second);
+                GGML_ASSERT(kr > 0 && kr <= k_top);
+                row_k.push_back(kr);
             }
         }
     }
+    const uint32_t n_rows = (uint32_t) row_k.size();
 
     res->t_sampled.resize(n_rows, nullptr);
     res->t_sampled_probs.resize(n_rows, nullptr);
@@ -4820,8 +4833,9 @@ void llm_graph_context::build_sampling_mtp_shortlist(int32_t k_top) const {
     const auto [packed_topk, ids_topk] = build_shortlist_topk(w, x, k_top, (int64_t) model.vocab.n_tokens());
 
     for (uint32_t row = 0; row < n_rows; ++row) {
-        ggml_tensor * lrow = ggml_view_1d(ctx0, packed_topk, k_top, (size_t) row * packed_topk->nb[1]);
-        ggml_tensor * crow = ggml_view_1d(ctx0, ids_topk,    k_top, (size_t) row * ids_topk->nb[1]);
+        const int32_t kr = row_k[row];
+        ggml_tensor * lrow = ggml_view_1d(ctx0, packed_topk, kr, (size_t) row * packed_topk->nb[1]);
+        ggml_tensor * crow = ggml_view_1d(ctx0, ids_topk,    kr, (size_t) row * ids_topk->nb[1]);
         ggml_format_name(lrow, "mtp_top_k_logits_%u", row);
         ggml_format_name(crow, "mtp_top_k_ids_%u", row);
 
@@ -4837,33 +4851,30 @@ void llm_graph_context::build_sampling_mtp_shortlist(int32_t k_top) const {
 
 int32_t llm_graph_context::dspark_shortlist_top_k() const {
     if (mtp_sign_table == nullptr || dspark_markov_sign_table == nullptr ||
-        cparams.embeddings || samplers.empty()) {
+        cparams.embeddings || samplers.empty() || ubatch.output == nullptr) {
         return 0;
     }
-    int32_t k_common = 0;
-    for (const auto & [seq_id, sampler] : samplers) {
-        const int32_t k = llama_sampler_get_pure_top_k(sampler);
+    int32_t k_max = 0;
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (!ubatch.output[i]) {
+            continue;
+        }
+        if (ubatch.n_seq_id[i] != 1) {
+            return 0;
+        }
+        const auto it = samplers.find(ubatch.seq_id[i][0]);
+        if (it == samplers.end()) {
+            return 0;
+        }
+        const int32_t k = llama_sampler_get_pure_top_k(it->second);
         if (k <= 0 || k > 64) {
             return 0;
         }
-        if (k_common == 0) {
-            k_common = k;
-        } else if (k_common != k) {
-            return 0;
-        }
-        (void) seq_id;
-    }
-    if (ubatch.output != nullptr) {
-        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-            if (!ubatch.output[i]) {
-                continue;
-            }
-            if (ubatch.n_seq_id[i] != 1 || samplers.find(ubatch.seq_id[i][0]) == samplers.end()) {
-                return 0;
-            }
+        if (k > k_max) {
+            k_max = k;
         }
     }
-    return k_common;
+    return k_max;
 }
 
 ggml_tensor * llm_graph_context::unwrap_dspark_base_mul_mat(ggml_tensor * t, int64_t n_vocab) const {
@@ -5057,8 +5068,12 @@ void llm_graph_context::build_sampling() const {
 
         for (uint32_t row = 0; row < n_rows; ++row) {
             const uint32_t tok_i = out_tok_idxs[row];
-            ggml_tensor * lrow = ggml_view_1d(ctx0, res->t_shortlist_logits, k_top, (size_t) tok_i * res->t_shortlist_logits->nb[1]);
-            ggml_tensor * crow = ggml_view_1d(ctx0, res->t_shortlist_ids,    k_top, (size_t) tok_i * res->t_shortlist_ids->nb[1]);
+            const auto it = samplers.find(ubatch.seq_id[tok_i][0]);
+            GGML_ASSERT(it != samplers.end());
+            const int32_t kr = llama_sampler_get_pure_top_k(it->second);
+            GGML_ASSERT(kr > 0 && kr <= k_top);
+            ggml_tensor * lrow = ggml_view_1d(ctx0, res->t_shortlist_logits, kr, (size_t) tok_i * res->t_shortlist_logits->nb[1]);
+            ggml_tensor * crow = ggml_view_1d(ctx0, res->t_shortlist_ids,    kr, (size_t) tok_i * res->t_shortlist_ids->nb[1]);
             ggml_format_name(lrow, "dspark_top_k_logits_%u", row);
             ggml_format_name(crow, "dspark_top_k_ids_%u", row);
 
