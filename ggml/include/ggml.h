@@ -434,7 +434,6 @@ extern "C" {
         GGML_OP_SLEEP,
 
         GGML_OP_SIGMOID_BACK,
-        GGML_OP_QSA_MASK,   // furnace: appended last so the ids above stay stable
 
         GGML_OP_COUNT,
     };
@@ -2237,19 +2236,6 @@ extern "C" {
             int                   k);
 
     // the attention mask of a qwen4exp block-sparse (QSA) layer, straight from the indexer's block scores
-    //   score    F32 [n_blocks, n_tps, n_stream]       biased score of each block for each query
-    //   cell_blk I32 [n_kv, n_stream]                  block of each cell
-    //   kq_mask  F16/F32 [n_kv, n_tps, 1, n_stream]    the causal/sequence mask, 0 or -INFINITY
-    // for query i a block takes part when kq_mask keeps one of its cells. A block scored +INFINITY (the incomplete tail)
-    // is always kept; of the others the n_top highest scored are kept, ties in ascending block index. The result
-    // (kq_mask's type and shape) is kq_mask at the cells of the kept blocks and -INFINITY elsewhere
-    GGML_API struct ggml_tensor * ggml_qsa_mask(
-            struct ggml_context * ctx,
-            struct ggml_tensor  * score,
-            struct ggml_tensor  * cell_blk,
-            struct ggml_tensor  * kq_mask,
-            int                   n_top);
-
     GGML_API struct ggml_tensor * ggml_arange(
             struct ggml_context * ctx,
             float                 start,

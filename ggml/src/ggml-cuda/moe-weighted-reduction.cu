@@ -16,23 +16,21 @@ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ exp
         return;
     }
 
-    const auto get_scale = [&](const int expert, const uint64_t row) {
+    const uint64_t first_row = (uint64_t) token * n_expert_used;
+    float          sum       = 0.0f;
+
+    for (int expert = 0; expert < n_expert_used; ++expert) {
+        const uint64_t row = first_row + expert;
         if constexpr (gather) {
-            return expert_scale[scale_ids[token * ids_stride + expert]];
+            const int32_t sid = scale_ids[token * ids_stride + expert];
+            if (sid < 0) {
+                continue;
+            }
+            sum += (experts[row * n_embd + col] * expert_scale[sid]) * weights[row];
         } else {
-            GGML_UNUSED(expert);
-            return expert_scale != nullptr ? expert_scale[row] : 1.0f;
+            const float scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
+            sum += (experts[row * n_embd + col] * scale) * weights[row];
         }
-    };
-
-    const uint64_t first_row   = (uint64_t) token * n_expert_used;
-    const float    first_scale = get_scale(0, first_row);
-    float          sum         = (experts[first_row * n_embd + col] * first_scale) * weights[first_row];
-
-    for (int expert = 1; expert < n_expert_used; ++expert) {
-        const uint64_t row   = first_row + expert;
-        const float   scale = get_scale(expert, row);
-        sum += (experts[row * n_embd + col] * scale) * weights[row];
     }
     dst[token * n_embd + col] = sum;
 }

@@ -4,7 +4,6 @@
 
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common.cuh"
-#include "ggml-cuda/qsa-mask.cuh"
 #include "ggml-cuda/graph.cuh"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
@@ -4193,9 +4192,6 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_TOP_K:
             ggml_cuda_op_top_k(ctx, dst);
             break;
-        case GGML_OP_QSA_MASK:
-            ggml_cuda_op_qsa_mask(ctx, dst);
-            break;
         case GGML_OP_ARGSORT:
             ggml_cuda_op_argsort(ctx, dst);
             break;
@@ -4472,10 +4468,13 @@ static bool ggml_cuda_is_view_op(const ggml_op op) {
     return op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE;
 }
 
-// whether the bytes [data, data + nbytes) of two tensors overlap
+// whether the addressed byte spans [data, data + span) of two tensors overlap
 static bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
-    const char * a0 = (const char *) a->data; const char * a1 = a0 + ggml_nbytes(a);
-    const char * b0 = (const char *) b->data; const char * b1 = b0 + ggml_nbytes(b);
+    if (a == nullptr || b == nullptr || a->data == nullptr || b->data == nullptr) {
+        return false;
+    }
+    const uintptr_t a0 = (uintptr_t) a->data; const uintptr_t a1 = a0 + ggml_cuda_tensor_span(a);
+    const uintptr_t b0 = (uintptr_t) b->data; const uintptr_t b1 = b0 + ggml_cuda_tensor_span(b);
     return a0 < b1 && b0 < a1;
 }
 
@@ -5965,19 +5964,6 @@ static bool ggml_cuda_match_qsa_score(const ggml_cgraph * cgraph, int i, ggml_cu
         return false;
     }
 
-    // the block scores alone (the caller selects from them, GGML_OP_QSA_MASK): stop at the bias add
-    if (j + 1 >= cgraph->n_nodes || cgraph->nodes[j + 1]->op != GGML_OP_PERMUTE) {
-        if (!ggml_is_contiguous(badd) || badd->type != GGML_TYPE_F32 || ggml_nelements(badd) != keys->ne[1]) {
-            return false;
-        }
-        m.n_nodes  = j - i + 1;
-        m.n_head   = n_head;
-        m.keys     = keys;
-        m.q        = q;
-        m.bias     = badd->src[1];
-        m.dst      = const_cast<ggml_tensor *>(badd);
-        return true;
-    }
     const ggml_tensor * p1 = next(GGML_OP_PERMUTE, badd, 1);
     const ggml_tensor * c1 = p1 ? next(GGML_OP_CONT, p1, 1) : nullptr;
     const ggml_tensor * gr = c1 ? next(GGML_OP_GET_ROWS, c1, 1) : nullptr;
@@ -7785,6 +7771,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     if (ggml_cuda_try_hc_post_norm(cuda_ctx, cgraph, i + 4, g, a, b, true) > 0 &&
                             ggml_cuda_compute_forward(*cuda_ctx, inj)) {
                         ggml_cuda_repack_xq_invalidate(*cuda_ctx, inj);
+                        cuda_ctx->q8_1_cache.invalidate(inj);
                         const int n_hc = ggml_cuda_try_hc_post_norm(cuda_ctx, cgraph, i + 4, g, a, b);
                         GGML_ASSERT(n_hc > 0);
                         return 4 + n_hc;
@@ -7868,16 +7855,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             // memory with the output (it is dead after the matmul and the fused kernel reads only its
             // quantized copy), but the weights and ids are read by the fused kernel
             const int output_idx = i + match.node_count;
-            auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
-                const char * a0 = (const char *) a->data; const char * a1 = a0 + ggml_nbytes(a);
-                const char * b0 = (const char *) b->data; const char * b1 = b0 + ggml_nbytes(b);
-                return a0 < b1 && b0 < a1;
-            };
             // ids may share memory with dst (the allocator reuses the dead routing buffer): the fused
             // kernel then reads a copy. The expert weights live in the repack buffer.
             const bool red_ok  = ggml_cuda_check_fusion_memory_ranges(cgraph, i + 1, match.node_count, &output_idx, 1);
-            const bool ids_ovl = overlap(match.dst, node->src[2]);
-            const bool mem_ok  = red_ok && !overlap(match.dst, node->src[0]);
+            const bool ids_ovl = ggml_cuda_tensors_overlap(match.dst, node->src[2]);
+            const bool mem_ok  = red_ok && !ggml_cuda_tensors_overlap(match.dst, node->src[0]);
             const bool launched = mem_ok && ggml_cuda_mul_mat_id_repacked_down_reduce(*cuda_ctx, node->src[0], node->src[1],
                 node->src[2], match.weights, match.expert_scale, match.dst, ids_ovl);
             if (dbg && dbg_left > 0 && !launched) {
@@ -7885,7 +7867,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 fprintf(stderr, "down_reduce: %s (%s %ldx%ldx%ld) next %s: red_ok=%d ids_ovl=%d w_ovl=%d launched=%d n_used=%ld src1 [%ld,%ld,%ld]\n",
                     node->name, ggml_type_name(node->src[0]->type), (long) node->src[0]->ne[0], (long) node->src[0]->ne[1],
                     (long) node->src[0]->ne[2], ggml_op_name(cgraph->nodes[i + 1]->op), (int) red_ok, (int) ids_ovl,
-                    (int) overlap(match.dst, node->src[0]), (int) launched,
+                    (int) ggml_cuda_tensors_overlap(match.dst, node->src[0]), (int) launched,
                     (long) node->src[2]->ne[0], (long) node->src[1]->ne[0], (long) node->src[1]->ne[1], (long) node->src[1]->ne[2]);
             }
             if (launched) {
@@ -7970,7 +7952,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     static const bool moe_scale_gather_off = getenv("GGML_CUDA_NO_MOE_SCALE_GATHER_FUSION") != nullptr;
-    if (!moe_scale_gather_off && node->op == GGML_OP_REPEAT) {
+    if (no_concurrent && !moe_scale_gather_off && node->op == GGML_OP_REPEAT) {
         ggml_cuda_moe_weighted_reduction_match match;
         const ggml_tensor * scale = nullptr;
         const ggml_tensor * ids   = nullptr;
@@ -9200,9 +9182,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             // the vector path with a 32-thread block, as ggml_cuda_op_rms_norm would launch it
             const bool vec = d % 4 == 0 && d/4 <= 32 && ((uintptr_t) node->data % 16) == 0 && ggml_cuda_is_aligned(x, 16);
             const auto overlap = [](const ggml_tensor * p, const ggml_tensor * q) {
-                const char * p0 = (const char *) p->data; const char * p1 = p0 + ggml_nbytes(p);
-                const char * q0 = (const char *) q->data; const char * q1 = q0 + ggml_nbytes(q);
-                return p0 < q1 && q0 < p1;
+                return ggml_cuda_tensors_overlap(p, q);
             };
             const bool ok = vec && node->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) &&
                 node->ne[3] == 1 && nh <= 65535 && ggml_is_contiguous(node) &&
@@ -9397,6 +9377,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         if (n >= 2) {
             for (int k = 1; k < n; ++k) {
                 ggml_cuda_repack_xq_invalidate(*cuda_ctx, group[k]);
+                cuda_ctx->q8_1_cache.invalidate(group[k]);
                 cuda_ctx->mmvq_multi_pending.push_back(group[k]);
             }
             ggml_cuda_mul_mat_vec_q_multi(*cuda_ctx, group, n);
@@ -11174,10 +11155,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
         case GGML_OP_SUM:
             return ggml_is_contiguously_allocated(op->src[0]);
-        case GGML_OP_QSA_MASK:
-            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_I32 &&
-                (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) && op->ne[1]*op->ne[3] <= 65535 &&
-                op->src[0]->ne[0] <= INT32_MAX && op->ne[0] <= INT32_MAX;
         case GGML_OP_TOP_K:
             return op->src[0]->ne[0] <= INT_MAX;
         case GGML_OP_ARGSORT:

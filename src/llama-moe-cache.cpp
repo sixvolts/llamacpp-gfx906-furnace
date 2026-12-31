@@ -1865,12 +1865,10 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     // the side that looks up the layers of the group in this graph, each graph that reads its experts sets it
     const int32_t ig = il >= 0 && il < (int32_t) pimpl->layers.size() ? pimpl->layers[il].ig : -1;
     const bool in_graph = ig >= 0 && pimpl->lookup_in_graph(g, ig);
-    if (ig >= 0 && pimpl->groups[ig].dev.ok) {
-        g.res->add_input(std::make_unique<impl::input>(pimpl.get(), ig, in_graph));
-    }
 
     // part of the misses may be computed from the host experts, but not with weights before the FFN, LoRAs or rotated experts
-    bool cpu_part = !layer.weight_before_ffn && g.loras->empty();
+    const bool no_loras = g.loras == nullptr || g.loras->empty();
+    bool cpu_part = !layer.weight_before_ffn && no_loras;
     for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
         cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
     }
@@ -1906,6 +1904,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         if (!ggml_backend_supports_op(pimpl->backend(il), assign)) {
             return {};
         }
+        if (ig >= 0 && pimpl->groups[ig].dev.ok) {
+            g.res->add_input(std::make_unique<impl::input>(pimpl.get(), ig, true));
+        }
         ggml_backend_sched_set_tensor_backend(g.sched, assign, pimpl->backend(il));
         g.cb(assign, "ffn_moe_slots", il);
 
@@ -1933,7 +1934,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         // two passes: the cached experts are computed while the missing ones are copied, then the copied ones
         // the rows of the experts that a pass skips must be zero: a bias would make them count for the input scale of the down projection,
         // and a LoRA adds its delta for all the selected experts
-        const bool two_pass = !layer.biases && g.loras->empty();
+        const bool two_pass = !layer.biases && no_loras;
 
         llama_moe_cache_lookup res;
         res.il    = il;
@@ -1952,6 +1953,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
     if (!ggml_backend_supports_op(pimpl->backend(il), slots)) {
         return {};
+    }
+    if (ig >= 0 && pimpl->groups[ig].dev.ok) {
+        g.res->add_input(std::make_unique<impl::input>(pimpl.get(), ig, false));
     }
     ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
     g.cb(slots, "ffn_moe_slots", il);

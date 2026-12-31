@@ -138,8 +138,8 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const int64_t row_used   = top_k + top_k * top_k;
 
-    bool want_raw_logits = false;
-    if (g.ubatch.output != nullptr) {
+    bool want_raw_logits = g.n_outputs > 0;
+    if (!want_raw_logits && g.ubatch.output != nullptr) {
         for (int64_t i = 0; i < n_tokens; ++i) {
             if (g.ubatch.output[i]) {
                 want_raw_logits = true;
@@ -149,11 +149,17 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     }
 
     const auto [lm_w, lm_s] = llama_model_dflash::get_lm_head(g, model);
+    const llama_model * lm_model = (model.output == nullptr && g.cparams.ctx_other != nullptr) ? llama_get_model(g.cparams.ctx_other) : &model;
     const int64_t n_vocab = (int64_t) model.vocab.n_tokens();
     const int64_t n_waves = lm_w != nullptr ? (lm_w->ne[1] + 255) / 256 : 0;
     const int64_t V_limit = (lm_w != nullptr && n_vocab > 0 && n_vocab < lm_w->ne[1]) ? n_vocab : (lm_w != nullptr ? lm_w->ne[1] : 0);
+    const bool no_lora_or_hdmd =
+        (g.loras == nullptr || g.loras->empty()) &&
+        g.hdmd == nullptr &&
+        lm_w != nullptr && lm_model != nullptr && lm_model->get_w_scale(lm_w) == nullptr;
     const bool use_shortlist =
         !want_raw_logits &&
+        no_lora_or_hdmd &&
         g.mtp_sign_table != nullptr &&
         lm_w != nullptr && lm_s == nullptr && !model.d2t &&
         lm_w->view_src == nullptr && ggml_is_contiguous(lm_w) && ggml_n_dims(lm_w) == 2 &&

@@ -657,6 +657,24 @@ static __global__ void __launch_bounds__(1024, 1) repack_tile_map(
     }
 }
 
+// Zero dst rows for skipped MoE slots (ids[it*si1 + iex] < 0), matching upstream #33618.
+static __global__ void repack_zero_skipped_slots(
+        const int32_t * __restrict__ ids, float * __restrict__ dst,
+        const int n_assign, const int n_used, const int si1,
+        const uint32_t ne1, const uint32_t dst_s1) {
+    for (int a = blockIdx.x; a < n_assign; a += gridDim.x) {
+        const int it  = a / n_used;
+        const int iex = a - it * n_used;
+        if (ids[(int64_t) it * si1 + iex] >= 0) {
+            continue;
+        }
+        float * row = dst + (size_t) a * dst_s1;
+        for (uint32_t r = threadIdx.x; r < ne1; r += blockDim.x) {
+            row[r] = 0.0f;
+        }
+    }
+}
+
 // GGML_CUDA_NO_KQ_HOIST=1: dense Q4_K/Q5_K/Q6_K matvecs and the dense Q4_K GLU run the pre-R10a
 // guarded per-row loop (A/B switch for the clamp + hoisted-load change).
 static bool kq_hoist() {
@@ -690,23 +708,34 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q4k_repacked(
         const int32_t * __restrict__ expert_bounds, const uint32_t n_expert,
         const size_t expert_stride, const uint32_t xs_id, const uint32_t dst_s1) {
 #if defined(GGML_USE_HIP) && defined(GCN)
+    constexpr int ROWS = 2;
+    const int wave = threadIdx.x >> 6;
+    const int lane = threadIdx.x & 63;
+    const int row0 = blockIdx.x * (ROWS * 4) + wave * ROWS;
     if constexpr (HAS_IDS) {
         // decode (one token): slot a maps directly — expert ids_raw[a],
         // activation column a, dst column a. No compaction kernel needed
         // (ids_src1 carries the RAW ids tensor here).
         const uint32_t a = blockIdx.y;
-        const uint32_t e = (uint32_t) ids_src1[a];
+        const int32_t e_raw = ids_src1[a];
+        y += (size_t) a * dst_s1;
+        if (e_raw < 0) {
+            if (lane == 0) {
+                for (int r = 0; r < ROWS; ++r) {
+                    if (row0 + r < (int) ne1) {
+                        y[row0 + r] = 0.0f;
+                    }
+                }
+            }
+            return;
+        }
+        const uint32_t e = (uint32_t) e_raw;
         wbase += e * expert_stride;
         xq    += (size_t) a * xs_id;
-        y     += (size_t) a * dst_s1;
         GGML_UNUSED_VARS(ids_dst, expert_bounds, n_expert);
     } else {
         GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_id, dst_s1);
     }
-    constexpr int ROWS = 2;
-    const int wave = threadIdx.x >> 6;
-    const int lane = threadIdx.x & 63;
-    const int row0 = blockIdx.x * (ROWS * 4) + wave * ROWS;
     const uint32_t n_sub = ne0 >> 5;
     const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
 
@@ -845,23 +874,34 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q5k_repacked(
         const int32_t * __restrict__ expert_bounds, const uint32_t n_expert,
         const size_t expert_stride, const uint32_t xs_id, const uint32_t dst_s1) {
 #if defined(GGML_USE_HIP) && defined(GCN)
+    constexpr int ROWS = 2;
+    const int wave = threadIdx.x >> 6;
+    const int lane = threadIdx.x & 63;
+    const int row0 = blockIdx.x * (ROWS * 4) + wave * ROWS;
     if constexpr (HAS_IDS) {
         // decode (one token): slot a maps directly — expert ids_raw[a],
         // activation column a, dst column a. No compaction kernel needed
         // (ids_src1 carries the RAW ids tensor here).
         const uint32_t a = blockIdx.y;
-        const uint32_t e = (uint32_t) ids_src1[a];
+        const int32_t e_raw = ids_src1[a];
+        y += (size_t) a * dst_s1;
+        if (e_raw < 0) {
+            if (lane == 0) {
+                for (int r = 0; r < ROWS; ++r) {
+                    if (row0 + r < (int) ne1) {
+                        y[row0 + r] = 0.0f;
+                    }
+                }
+            }
+            return;
+        }
+        const uint32_t e = (uint32_t) e_raw;
         wbase += e * expert_stride;
         xq    += (size_t) a * xs_id;
-        y     += (size_t) a * dst_s1;
         GGML_UNUSED_VARS(ids_dst, expert_bounds, n_expert);
     } else {
         GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_id, dst_s1);
     }
-    constexpr int ROWS = 2;
-    const int wave = threadIdx.x >> 6;
-    const int lane = threadIdx.x & 63;
-    const int row0 = blockIdx.x * (ROWS * 4) + wave * ROWS;
     const uint32_t n_sub = ne0 >> 5;
     const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
     const uint32_t n_super = n_sub >> 3;
@@ -1140,20 +1180,31 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q5_1_repacked(
         const int32_t * __restrict__ expert_bounds, const uint32_t n_expert,
         const size_t expert_stride, const uint32_t xs_id, const uint32_t dst_s1) {
 #if defined(GGML_USE_HIP) && defined(GCN)
-    if constexpr (HAS_IDS) {
-        const uint32_t a = blockIdx.y;
-        const uint32_t e = (uint32_t) ids_src1[a];
-        wbase += e * expert_stride;
-        xq    += (size_t) a * xs_id;
-        y     += (size_t) a * dst_s1;
-        GGML_UNUSED_VARS(ids_dst, expert_bounds, n_expert);
-    } else {
-        GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_id, dst_s1);
-    }
     constexpr int ROWS = 2;
     const int wave = threadIdx.x >> 6;
     const int lane = threadIdx.x & 63;
     const int row0 = blockIdx.x * (ROWS * 4) + wave * ROWS;
+    if constexpr (HAS_IDS) {
+        const uint32_t a = blockIdx.y;
+        const int32_t e_raw = ids_src1[a];
+        y += (size_t) a * dst_s1;
+        if (e_raw < 0) {
+            if (lane == 0) {
+                for (int r = 0; r < ROWS; ++r) {
+                    if (row0 + r < (int) ne1) {
+                        y[row0 + r] = 0.0f;
+                    }
+                }
+            }
+            return;
+        }
+        const uint32_t e = (uint32_t) e_raw;
+        wbase += e * expert_stride;
+        xq    += (size_t) a * xs_id;
+        GGML_UNUSED_VARS(ids_dst, expert_bounds, n_expert);
+    } else {
+        GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_id, dst_s1);
+    }
     const uint32_t n_sub = ne0 >> 5;
     const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
 
@@ -1226,8 +1277,11 @@ static __device__ __forceinline__ bool moe_dedup_route(
     const int lane = threadIdx.x % 64;
     const int a    = blockIdx.y;
     const int tok  = a / n_used;
-    const int idv  = lane < n_used*n_tok ? ids[lane] : -1;
+    const int idv  = lane < n_used*n_tok ? ids[lane] : INT_MIN;
     e = __builtin_amdgcn_readlane(idv, a);
+    if (e < 0) {
+        return false; // skipped slot: caller zeros y[a]
+    }
     const uint64_t m = __ballot(idv == e);
     if (m & ((uint64_t{1} << (tok*n_used)) - 1)) {
         return false; // an earlier token owns e
@@ -1260,25 +1314,31 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q5_1_repacked_seg(
         const int32_t * __restrict__ ids_src1, const size_t expert_stride,
         const uint32_t xs_id, const uint32_t dst_s1) {
 #if defined(GGML_USE_HIP) && defined(GCN)
+    constexpr int ROWS_PER_BLOCK = 256 / SEG;
+    const uint32_t row = blockIdx.x * ROWS_PER_BLOCK + threadIdx.x / SEG;
+    const uint32_t sb  = threadIdx.x % SEG;
     if constexpr (HAS_IDS) {
         const uint32_t a = blockIdx.y;
-        const uint32_t e = (uint32_t) ids_src1[a];
+        const int32_t e_raw = ids_src1[a];
+        y += (size_t) a * dst_s1;
+        if (e_raw < 0) {
+            if (sb == 0 && row < ne1) {
+                y[row] = 0.0f;
+            }
+            return;
+        }
+        const uint32_t e = (uint32_t) e_raw;
         wbase += e * expert_stride;
         xq    += (size_t) a * xs_id;
-        y     += (size_t) a * dst_s1;
     } else {
         GGML_UNUSED_VARS(ids_src1, expert_stride, xs_id, dst_s1);
     }
-    constexpr int ROWS_PER_BLOCK = 256 / SEG;
     const uint32_t n_sub = ne0 >> 5;
     const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
 
     const uint4    * nib = reinterpret_cast<const uint4 *>(wbase);
     const uint32_t * qhp = reinterpret_cast<const uint32_t *>(wbase + (size_t) ne1 * nsp * 16);
     const half2    * dmp = reinterpret_cast<const half2 *>(wbase + (size_t) ne1 * nsp * 20);
-
-    const uint32_t row = blockIdx.x * ROWS_PER_BLOCK + threadIdx.x / SEG;
-    const uint32_t sb  = threadIdx.x % SEG;
 
     float acc = 0.0f;
     if (row < ne1 && sb < n_sub) {
@@ -1321,18 +1381,29 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q5_1_repacked_pack(
         const uint32_t xs_id, const uint32_t dst_s1) {
 #if defined(GGML_USE_HIP) && defined(GCN)
     __shared__ float red[DOWN_R][256];
-    if constexpr (HAS_IDS) {
-        const uint32_t a = blockIdx.y;
-        const uint32_t e = (uint32_t) ids_src1[a];
-        wbase += e * expert_stride;
-        xq    += (size_t) a * xs_id;
-        y     += (size_t) a * dst_s1;
-    } else {
-        GGML_UNUSED_VARS(ids_src1, expert_stride, xs_id, dst_s1);
-    }
     const uint32_t n_sub = ne0 >> 5;
     const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
     const uint32_t rpb   = 256u / n_sub; // rows per group
+    if constexpr (HAS_IDS) {
+        const uint32_t a = blockIdx.y;
+        const int32_t e_raw = ids_src1[a];
+        y += (size_t) a * dst_s1;
+        if (e_raw < 0) {
+            const uint32_t n_rows_blk = rpb * DOWN_R;
+            for (uint32_t tr = threadIdx.x; tr < n_rows_blk; tr += 256) {
+                const uint32_t row = blockIdx.x * n_rows_blk + tr;
+                if (row < ne1) {
+                    y[row] = 0.0f;
+                }
+            }
+            return;
+        }
+        const uint32_t e = (uint32_t) e_raw;
+        wbase += e * expert_stride;
+        xq    += (size_t) a * xs_id;
+    } else {
+        GGML_UNUSED_VARS(ids_src1, expert_stride, xs_id, dst_s1);
+    }
     const uint4    * nib = reinterpret_cast<const uint4 *>(wbase);
     const uint32_t * qhp = reinterpret_cast<const uint32_t *>(wbase + (size_t) ne1 * nsp * 16);
     const half2    * dmp = reinterpret_cast<const half2 *>(wbase + (size_t) ne1 * nsp * 20);
@@ -1423,11 +1494,13 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q5_1_repacked_down_red
     const bool active  = e < (uint32_t) n_used;
     const uint32_t ea  = active ? e : 0u;
     const uint32_t sba = active ? sb : 0u;
-    const uint8_t * wb = wbase + (size_t) ids[ea] * expert_stride;
+    const int32_t  eid = active ? ids[ea] : -1;
+    const bool valid_e = active && eid >= 0;
+    const uint8_t * wb = wbase + (size_t) (valid_e ? eid : 0) * expert_stride;
     const uint4    * nib = reinterpret_cast<const uint4 *>(wb);
     const uint32_t * qhp = reinterpret_cast<const uint32_t *>(wb + (size_t) ne1 * nsp * 16);
     const half2    * dmp = reinterpret_cast<const half2 *>(wb + (size_t) ne1 * nsp * 20);
-    const float w_e = active ? weights[ea] * (scale != nullptr ? scale[ea] : 1.0f) : 0.0f;
+    const float w_e = valid_e ? weights[ea] * (scale != nullptr ? scale[ea] : 1.0f) : 0.0f;
 
     const uint32_t row0 = blockIdx.x * R;
     uint4    q[R];
@@ -1463,7 +1536,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q5_1_repacked_down_red
             idot = ggml_cuda_dp4a((int) hi, x[j + 4], idot);
         }
         const float2 d = __half22float2(dm[g]);
-        red[g][tid] = w_e * (d.x * dx * (float) idot + d.y * sx);
+        red[g][tid] = valid_e ? w_e * (d.x * dx * (float) idot + d.y * sx) : 0.0f;
     }
     __syncthreads();
     const uint32_t wave = tid >> 6;
@@ -1494,16 +1567,26 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_kq_repacked_pack(
 #if defined(GGML_USE_HIP) && defined(GCN)
     static_assert(type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K, "unsupported type");
     __shared__ float red[DOWN_R][256];
-    const uint32_t a = blockIdx.y;
-    const uint32_t e = (uint32_t) ids_src1[a];
-    wbase += e * expert_stride;
-    xq    += (size_t) a * xs_id;
-    y     += (size_t) a * dst_s1;
-
     const uint32_t n_sub   = ne0 >> 5;
     const uint32_t nsp     = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
     const uint32_t n_super = n_sub >> 3;
     const uint32_t rpb     = 256u / n_sub;
+    const uint32_t a = blockIdx.y;
+    const int32_t e_raw = ids_src1[a];
+    y += (size_t) a * dst_s1;
+    if (e_raw < 0) {
+        const uint32_t n_rows_blk = rpb * DOWN_R;
+        for (uint32_t tr = threadIdx.x; tr < n_rows_blk; tr += 256) {
+            const uint32_t row = blockIdx.x * n_rows_blk + tr;
+            if (row < ne1) {
+                y[row] = 0.0f;
+            }
+        }
+        return;
+    }
+    const uint32_t e = (uint32_t) e_raw;
+    wbase += e * expert_stride;
+    xq    += (size_t) a * xs_id;
     const size_t   plane   = (size_t) ne1 * nsp;
     const uint4   * nib = reinterpret_cast<const uint4 *>(wbase);
     const uint8_t * p1  = wbase + plane * 16;
@@ -1701,23 +1784,34 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q6k_repacked(
         const int32_t * __restrict__ expert_bounds, const uint32_t n_expert,
         const size_t expert_stride, const uint32_t xs_id, const uint32_t dst_s1) {
 #if defined(GGML_USE_HIP) && defined(GCN)
+    constexpr int ROWS = 2;
+    const int wave = threadIdx.x >> 6;
+    const int lane = threadIdx.x & 63;
+    const int row0 = blockIdx.x * (ROWS * 4) + wave * ROWS;
     if constexpr (HAS_IDS) {
         // decode (one token): slot a maps directly — expert ids_raw[a],
         // activation column a, dst column a. No compaction kernel needed
         // (ids_src1 carries the RAW ids tensor here).
         const uint32_t a = blockIdx.y;
-        const uint32_t e = (uint32_t) ids_src1[a];
+        const int32_t e_raw = ids_src1[a];
+        y += (size_t) a * dst_s1;
+        if (e_raw < 0) {
+            if (lane == 0) {
+                for (int r = 0; r < ROWS; ++r) {
+                    if (row0 + r < (int) ne1) {
+                        y[row0 + r] = 0.0f;
+                    }
+                }
+            }
+            return;
+        }
+        const uint32_t e = (uint32_t) e_raw;
         wbase += e * expert_stride;
         xq    += (size_t) a * xs_id;
-        y     += (size_t) a * dst_s1;
         GGML_UNUSED_VARS(ids_dst, expert_bounds, n_expert);
     } else {
         GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_id, dst_s1);
     }
-    constexpr int ROWS = 2;
-    const int wave = threadIdx.x >> 6;
-    const int lane = threadIdx.x & 63;
-    const int row0 = blockIdx.x * (ROWS * 4) + wave * ROWS;
     const uint32_t n_sub = ne0 >> 5;
     const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
     const uint32_t n_super = n_sub >> 3;
@@ -1847,20 +1941,31 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q3k_repacked(
         const int32_t * __restrict__ expert_bounds, const uint32_t n_expert,
         const size_t expert_stride, const uint32_t xs_id, const uint32_t dst_s1) {
 #if defined(GGML_USE_HIP) && defined(GCN)
-    if constexpr (HAS_IDS) {
-        const uint32_t a = blockIdx.y;
-        const uint32_t e = (uint32_t) ids_src1[a];
-        wbase += e * expert_stride;
-        xq    += (size_t) a * xs_id;
-        y     += (size_t) a * dst_s1;
-        GGML_UNUSED_VARS(ids_dst, expert_bounds, n_expert);
-    } else {
-        GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_id, dst_s1);
-    }
     constexpr int ROWS = 2;
     const int wave = threadIdx.x >> 6;
     const int lane = threadIdx.x & 63;
     const int row0 = blockIdx.x * (ROWS * 4) + wave * ROWS;
+    if constexpr (HAS_IDS) {
+        const uint32_t a = blockIdx.y;
+        const int32_t e_raw = ids_src1[a];
+        y += (size_t) a * dst_s1;
+        if (e_raw < 0) {
+            if (lane == 0) {
+                for (int r = 0; r < ROWS; ++r) {
+                    if (row0 + r < (int) ne1) {
+                        y[row0 + r] = 0.0f;
+                    }
+                }
+            }
+            return;
+        }
+        const uint32_t e = (uint32_t) e_raw;
+        wbase += e * expert_stride;
+        xq    += (size_t) a * xs_id;
+        GGML_UNUSED_VARS(ids_dst, expert_bounds, n_expert);
+    } else {
+        GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_id, dst_s1);
+    }
     const uint32_t n_sub = ne0 >> 5;
     const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
     const uint32_t n_super = n_sub >> 3;
@@ -1954,24 +2059,30 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q8_0_repacked_seg(
         const int32_t * __restrict__ ids_src1, const size_t expert_stride,
         const uint32_t xs_id, const uint32_t dst_s1) {
 #if defined(GGML_USE_HIP) && defined(GCN)
+    constexpr int ROWS_PER_BLOCK = 256 / SEG;
+    const uint32_t row = blockIdx.x * ROWS_PER_BLOCK + threadIdx.x / SEG;
+    const uint32_t sb  = threadIdx.x % SEG;
     if constexpr (HAS_IDS) {
         const uint32_t a = blockIdx.y;
-        const uint32_t e = (uint32_t) ids_src1[a];
+        const int32_t e_raw = ids_src1[a];
+        y += (size_t) a * dst_s1;
+        if (e_raw < 0) {
+            if (sb == 0 && row < ne1) {
+                y[row] = 0.0f;
+            }
+            return;
+        }
+        const uint32_t e = (uint32_t) e_raw;
         wbase += e * expert_stride;
         xq    += (size_t) a * xs_id;
-        y     += (size_t) a * dst_s1;
     } else {
         GGML_UNUSED_VARS(ids_src1, expert_stride, xs_id, dst_s1);
     }
-    constexpr int ROWS_PER_BLOCK = 256 / SEG;
     const uint32_t n_blocks = ne0 >> 5;
     const uint32_t nsp = ((n_blocks & (n_blocks - 1u)) == 0u) ? (n_blocks + 1u) : n_blocks;
 
     const int4     * qs4     = reinterpret_cast<const int4 *>(wbase);
     const uint16_t * d_plane = reinterpret_cast<const uint16_t *>(wbase + (size_t) ne1 * nsp * 32);
-
-    const uint32_t row = blockIdx.x * ROWS_PER_BLOCK + threadIdx.x / SEG;
-    const uint32_t sb  = threadIdx.x % SEG;
 
     float acc = 0.0f;
     if (row < ne1 && sb < n_blocks) {
@@ -2289,15 +2400,29 @@ static __global__ void __launch_bounds__(64 * NWAVES) mul_mat_vec_q8_0_repacked(
         const int32_t * __restrict__ expert_bounds, const uint32_t n_expert,
         const size_t expert_stride, const uint32_t xs_id, const uint32_t dst_s1) {
 #if defined(GGML_USE_HIP) && defined(GCN)
+    const int wave = threadIdx.x >> 6;
+    const int row0 = blockIdx.x * (ROWS * NWAVES) + wave * ROWS;
+    const int lane = threadIdx.x & 63;
     if constexpr (HAS_IDS) {
         // decode (one token): slot a maps directly — expert ids_raw[a],
         // activation column a, dst column a. No compaction kernel needed
         // (ids_src1 carries the RAW ids tensor here).
         const uint32_t a = blockIdx.y;
-        const uint32_t e = (uint32_t) ids_src1[a];
+        const int32_t e_raw = ids_src1[a];
+        y += (size_t) a * dst_s1;
+        if (e_raw < 0) {
+            if (lane == 0) {
+                for (int r = 0; r < ROWS; ++r) {
+                    if (row0 + r < (int) ne1) {
+                        y[row0 + r] = 0.0f;
+                    }
+                }
+            }
+            return;
+        }
+        const uint32_t e = (uint32_t) e_raw;
         wbase += e * expert_stride;
         xq    += (size_t) a * xs_id;
-        y     += (size_t) a * dst_s1;
         GGML_UNUSED_VARS(ids_dst, expert_bounds, n_expert);
     } else {
         GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_id, dst_s1);
@@ -2308,10 +2433,6 @@ static __global__ void __launch_bounds__(64 * NWAVES) mul_mat_vec_q8_0_repacked(
     const int      * qs_int  = reinterpret_cast<const int *>(wbase);
     const uint16_t * d_plane = reinterpret_cast<const uint16_t *>(
         wbase + (size_t) ne1 * nsp * 32);
-
-    const int wave = threadIdx.x >> 6;
-    const int row0 = blockIdx.x * (ROWS * NWAVES) + wave * ROWS;
-    const int lane = threadIdx.x & 63;
 
     float acc[ROWS] = {};
 
@@ -2398,21 +2519,32 @@ static __global__ void __launch_bounds__(256, MIN_BLOCKS) mul_mat_vec_q4k_repack
         const int32_t * __restrict__ expert_bounds, const uint32_t n_expert,
         const size_t expert_stride, const uint32_t xs_id, const uint32_t dst_s1) {
 #if defined(GGML_USE_HIP) && defined(GCN)
-    if constexpr (HAS_IDS) {
-        const uint32_t a = blockIdx.y; // slot index; see direct-map note above
-        const uint32_t e = (uint32_t) ids_src1[a];
-        wup   += e * expert_stride;
-        wgate += e * expert_stride;
-        xq    += (size_t) a * xs_id;
-        y     += (size_t) a * dst_s1;
-        GGML_UNUSED_VARS(ids_dst, expert_bounds, n_expert);
-    } else {
-        GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_id, dst_s1);
-    }
     // ROWS: template parameter
     const int wave = threadIdx.x >> 6;
     const int lane = threadIdx.x & 63;
     const int row0 = blockIdx.x * (ROWS * 4) + wave * ROWS;
+    if constexpr (HAS_IDS) {
+        const uint32_t a = blockIdx.y; // slot index; see direct-map note above
+        const int32_t e_raw = ids_src1[a];
+        y += (size_t) a * dst_s1;
+        if (e_raw < 0) {
+            if (lane == 0) {
+                for (int r = 0; r < ROWS; ++r) {
+                    if (row0 + r < (int) ne1) {
+                        y[row0 + r] = 0.0f;
+                    }
+                }
+            }
+            return;
+        }
+        const uint32_t e = (uint32_t) e_raw;
+        wup   += e * expert_stride;
+        wgate += e * expert_stride;
+        xq    += (size_t) a * xs_id;
+        GGML_UNUSED_VARS(ids_dst, expert_bounds, n_expert);
+    } else {
+        GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_id, dst_s1);
+    }
     const uint32_t n_sub = ne0 >> 5;
     const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
     const uint32_t n_super = n_sub >> 3;
@@ -2674,14 +2806,21 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q4k_repacked_glu16(
     constexpr uint32_t nsp     = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
     constexpr uint32_t n_super = n_sub / 8;
     const uint32_t a = blockIdx.y;
-    const uint32_t e = (uint32_t) ids[a];
-    xq += (size_t) a * xs_id;
+    const int32_t e_raw = ids[a];
     y  += (size_t) a * dst_s1;
-    const uint8_t * wb[2] = { wup + e * expert_stride, wgate + e * expert_stride };
-
     const int l16 = threadIdx.x % LANES;
     const uint32_t row = blockIdx.x * (256 / LANES) + threadIdx.x / LANES;
     const bool valid = row < ne1;
+    if (e_raw < 0) {
+        if (l16 == 0 && valid) {
+            y[row] = 0.0f;
+        }
+        return;
+    }
+    const uint32_t e = (uint32_t) e_raw;
+    xq += (size_t) a * xs_id;
+    const uint8_t * wb[2] = { wup + e * expert_stride, wgate + e * expert_stride };
+
     const uint32_t rr = valid ? row : 0;
 
     float acc[2] = { 0.0f, 0.0f };
@@ -2747,14 +2886,31 @@ static __global__ void __launch_bounds__(512) mul_mat_vec_q4k_repacked_glu16_q8(
     static_assert(ROWS == QK8_1, "one q8_1 block of outputs per launch block");
     __shared__ float s_y[ROWS];
     const uint32_t a = blockIdx.y;
-    const uint32_t e = (uint32_t) ids[a];
-    xq += (size_t) a * xs_id;
+    const int32_t e_raw = ids[a];
     y  += (size_t) a * dst_s1;
     yq += (size_t) a * yq_stride;
-    const uint8_t * wb[2] = { wup + e * expert_stride, wgate + e * expert_stride };
-
     const int l16 = threadIdx.x % LANES;
     const uint32_t row = blockIdx.x * ROWS + threadIdx.x / LANES; // ne1 % 32 == 0: always valid
+    if (e_raw < 0) {
+        if (l16 == 0) {
+            y[row] = 0.0f;
+        }
+        const int t = threadIdx.x;
+        if (t < (int) (sizeof(block_q8_1) / 4)) {
+            reinterpret_cast<uint32_t *>(yq + blockIdx.x)[t] = 0;
+        }
+        if (blockIdx.x == 0) {
+            const uint32_t n_blk = ne1 / QK8_1;
+            uint32_t * pz = reinterpret_cast<uint32_t *>(yq + n_blk);
+            for (uint32_t i = t; i < (yq_stride - n_blk) * (uint32_t) (sizeof(block_q8_1) / 4); i += 512) {
+                pz[i] = 0;
+            }
+        }
+        return;
+    }
+    const uint32_t e = (uint32_t) e_raw;
+    xq += (size_t) a * xs_id;
+    const uint8_t * wb[2] = { wup + e * expert_stride, wgate + e * expert_stride };
 
     float acc[2] = { 0.0f, 0.0f };
 #pragma unroll
@@ -2802,15 +2958,14 @@ static __global__ void __launch_bounds__(512) mul_mat_vec_q4k_repacked_glu16_q8(
     if (t < QK8_1) {
         const float xi = s_y[t];
         float amax = fabsf(xi);
-        float sum  = xi;
         amax = warp_reduce_max<QK8_1>(amax);
-        sum  = warp_reduce_sum<QK8_1>(sum);
         const float  d = amax / 127.0f;
         const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+        const int  sum = warp_reduce_sum<QK8_1>((int) q);
         block_q8_1 * b = yq + blockIdx.x;
         b->qs[t] = q;
         if (t == 0) {
-            b->ds = make_half2(d, sum);
+            b->ds = make_half2(d, d * sum);
         }
     }
     if (blockIdx.x == 0) {
@@ -2837,8 +2992,14 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q4k_repacked_glu16_ded
         const uint32_t ne1, const int glu_op, const int32_t * __restrict__ ids,
         const size_t expert_stride, const uint32_t xs, const uint32_t dst_s1, const int n_used, const int n_tok) {
 #if defined(GGML_USE_HIP) && defined(GCN)
+    const int l16 = threadIdx.x % LANES;
+    const uint32_t row = blockIdx.x * (256 / LANES) + threadIdx.x / LANES;
+    const bool valid = row < ne1;
     int e, sl[NTMAX];
     if (!moe_dedup_route<NTMAX>(ids, n_used, n_tok, e, sl)) {
+        if (e < 0 && l16 == 0 && valid) {
+            y[(size_t) blockIdx.y * dst_s1 + row] = 0.0f;
+        }
         return;
     }
     constexpr uint32_t n_sub   = LANES * ITERS;
@@ -2846,9 +3007,6 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q4k_repacked_glu16_ded
     constexpr uint32_t n_super = n_sub / 8;
     const uint8_t * wb[2] = { wup + (size_t) e * expert_stride, wgate + (size_t) e * expert_stride };
 
-    const int l16 = threadIdx.x % LANES;
-    const uint32_t row = blockIdx.x * (256 / LANES) + threadIdx.x / LANES;
-    const bool valid = row < ne1;
     const uint32_t rr = valid ? row : 0;
 
     float acc[NTMAX][2];
@@ -5545,7 +5703,7 @@ void ggml_cuda_repack_xq_invalidate(ggml_backend_cuda_context & ctx, const ggml_
         return;
     }
     const char * lo = (const char *) node->data;
-    const char * hi = lo + ggml_nbytes(node);
+    const char * hi = lo + ggml_cuda_tensor_span(node);
     auto & rc = ctx.repack_rc;
     for (auto & e : rc.xqc) {
         if (e.gen == ctx.graph_gen && (force || (e.producer != node && (keep == nullptr || e.producer != keep))) &&
@@ -5815,9 +5973,10 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
             rc.n_tokens == n_tokens && rc.n_used == n_expert_used && rc.ne02 == ne02 && rc.si1 == si1;
         // ids_src1[a] = it*sis1 + slot % ne11 (contiguous src1: sis1 == ne11),
         // ids_dst[a] = it*n_used + slot, so ne11 == n_used reuses ids_dst
+        const bool same_src1   = rc.ne11 == src1->ne[1] && rc.sis1 == sis1;
         const bool src1_is_dst = src1->ne[1] == n_expert_used && sis1 == n_expert_used;
-        if (route_hit && (rc.ne11 == src1->ne[1] || src1_is_dst)) {
-            p_ids_src1    = rc.ne11 == src1->ne[1] ? rc.ids_src1 : rc.ids_dst;
+        if (route_hit && (same_src1 || src1_is_dst)) {
+            p_ids_src1    = same_src1 ? rc.ids_src1 : rc.ids_dst;
             p_ids_dst     = rc.ids_dst;
             p_bounds      = rc.bounds;
             p_tile_off    = rc.tile_off;
@@ -5834,11 +5993,12 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
                 rc.gen        = ctx.graph_gen;
                 rc.ids        = ids;
                 rc.ids_data   = ids->data;
-                rc.ids_nbytes = ggml_nbytes(ids);
+                rc.ids_nbytes = ggml_cuda_tensor_span(ids);
                 rc.n_tokens = n_tokens;
                 rc.n_used   = n_expert_used;
                 rc.ne02     = ne02;
                 rc.si1      = si1;
+                rc.sis1     = sis1;
                 rc.ne11     = src1->ne[1];
                 p_ids_src1    = rc.ids_src1;
                 p_ids_dst     = rc.ids_dst;
@@ -5867,7 +6027,7 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
                 rc.x_gen    = ctx.graph_gen;
                 rc.x        = src1;
                 rc.x_data   = src1->data;
-                rc.x_nbytes = ggml_nbytes(src1);
+                rc.x_nbytes = ggml_cuda_tensor_span(src1);
                 rc.x_ne0  = src1->ne[0];
                 rc.x_ne1  = src1->ne[1];
                 rc.x_ne2  = src1->ne[2];
@@ -5994,6 +6154,15 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
 
     const dim3 grid((ne01 + MMQ_RP_BM - 1) / MMQ_RP_BM, max_tiles, 1);
 
+    // Zero dst rows for any skipped (-1) slots before writing active experts (handles route_hit too).
+    if (n_assign > 0) {
+        const uint32_t zblocks = (uint32_t) std::min<int64_t>(n_assign, 4096);
+        repack_zero_skipped_slots<<<zblocks, 256, 0, stream>>>(
+            (const int32_t *) ids->data, dst_d, (int) n_assign, (int) n_expert_used, (int) si1,
+            (uint32_t) ne01, dst_s1);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
     switch (repack_eff_type(src0->type)) {
         case GGML_TYPE_Q3_K:
             mmq_gemm_q3k_repacked<true, TN_ID><<<grid, 256, 0, stream>>>(
@@ -6073,7 +6242,8 @@ bool ggml_cuda_repack_should_fuse_glu(const ggml_tensor * up, const ggml_tensor 
         const int64_t n_expert_used = ids->ne[0];
         const int64_t ne02 = wu->ne[2];
         const int64_t small_max = (n_expert_used > 0 && ne02 >= 256 && ne02 / n_expert_used >= 24) ? 24 : 16;
-        return ids->ne[1] == n_tokens && glu->ne[2] == n_tokens && glu->ne[3] == 1 &&
+        return ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
+            ids->ne[1] == n_tokens && glu->ne[2] == n_tokens && glu->ne[3] == 1 &&
             glu->nb[1] == (size_t) glu->ne[0] * sizeof(float) &&
             glu->nb[2] == glu->nb[1] * glu->ne[1] &&
             (n_tokens == 1 || (!no_small && n_tokens <= small_max && x->ne[1] == 1));
@@ -6619,14 +6789,13 @@ static __global__ void __launch_bounds__(256) hc_up_pre_f32(
     for (int i = t; i < HC_UP_K; i += blockDim.x) {
         const float v = ggml_cuda_op_silu_single(scale * lo[i] + bias);
         float amax = fabsf(v);
-        float sum  = v;
         amax = warp_reduce_max<QK8_1>(amax);
-        sum  = warp_reduce_sum<QK8_1>(sum);
         const float  d = amax / 127.0f;
         const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
+        const int  sum = warp_reduce_sum<QK8_1>((int) q);
         aq[i / QK8_1].qs[i % QK8_1] = q;
         if (i % QK8_1 == 0) {
-            aq[i / QK8_1].ds = make_half2(d, sum);
+            aq[i / QK8_1].ds = make_half2(d, d * sum);
         }
     }
     __syncthreads();
@@ -6670,14 +6839,13 @@ static __global__ void __launch_bounds__(256) hc_up_pre_f32(
         dst[i0] = v;
         if (yq != nullptr) {
             float amax = fabsf(v);
-            float bsum = v;
             amax = warp_reduce_max<QK8_1>(amax);
-            bsum = warp_reduce_sum<QK8_1>(bsum);
             const float  d = amax / 127.0f;
             const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
+            const int bsum = warp_reduce_sum<QK8_1>((int) q);
             yq[i0 / QK8_1].qs[i0 % QK8_1] = q;
             if (i0 % QK8_1 == 0) {
-                yq[i0 / QK8_1].ds = make_half2(d, bsum);
+                yq[i0 / QK8_1].ds = make_half2(d, d * bsum);
             }
         }
     }

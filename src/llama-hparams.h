@@ -212,7 +212,6 @@ struct llama_hparams {
     uint32_t ssm_d_state = 0;
     uint32_t ssm_dt_rank = 0;
     uint32_t ssm_n_group = 0;
-    bool     ssm_gate_silu = false; // gated delta net output gate: silu instead of sigmoid (qwen4exp)
     float    ssm_norm_eps = 0.0f; // 0 = use f_norm_rms_eps
 
     // for MiniMax-Text-01 linear attention

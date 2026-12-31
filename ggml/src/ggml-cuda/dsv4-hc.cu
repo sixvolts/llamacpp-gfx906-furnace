@@ -158,14 +158,13 @@ static __global__ void dsv4_hc_pre_f32(
     if (yq != nullptr) {
         // q8_1 of the (contiguous) result for a repacked matvec consumer; the arithmetic of quantize_q8_1
         float amax = fabsf(v);
-        float bsum = v;
         amax = warp_reduce_max<QK8_1>(amax);
-        bsum = warp_reduce_sum<QK8_1>(bsum);
         const float  d = amax / 127.0f;
         const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
+        const int bsum = warp_reduce_sum<QK8_1>((int) q);
         yq[ir / QK8_1].qs[ir % QK8_1] = q;
         if (ir % QK8_1 == 0) {
-            yq[ir / QK8_1].ds = make_half2(d, bsum);
+            yq[ir / QK8_1].ds = make_half2(d, d * bsum);
         }
     }
 }

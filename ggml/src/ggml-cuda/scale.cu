@@ -79,14 +79,13 @@ static __global__ void scale_silu_f32(const float * x, float * dst, const float 
         dst[i] = v;
         if (yq != nullptr) {
             float amax = fabsf(v);
-            float sum  = v;
             amax = warp_reduce_max<QK8_1>(amax);
-            sum  = warp_reduce_sum<QK8_1>(sum);
             const float  d = amax / 127.0f;
             const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
+            const int  sum = warp_reduce_sum<QK8_1>((int) q);
             yq[i / QK8_1].qs[i % QK8_1] = q;
             if (i % QK8_1 == 0) {
-                yq[i / QK8_1].ds = make_half2(d, sum);
+                yq[i / QK8_1].ds = make_half2(d, d * sum);
             }
         }
     }

@@ -2598,12 +2598,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         if (sched->n_splits > 0 && splits[0].n_inputs > 0) {
             struct ggml_tensor * input = splits[0].inputs[0];
             ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
-            const int input_backend_id = ggml_backend_sched_backend_id(sched, input_backend);
-            ggml_backend_event_t input_event =
-                    input_backend_id >= 0 ? sched->events[input_backend_id][sched->cur_copy] : nullptr;
-            const size_t nbytes = ggml_nbytes(input);
-            saved.start_slot.resize(nbytes);
-            ggml_backend_sched_tp_tensor_get_to_ram(input_backend, input_event, input, saved.start_slot.data(), nbytes);
+            if (input_backend != nullptr) {
+                const int input_backend_id = ggml_backend_sched_backend_id(sched, input_backend);
+                ggml_backend_event_t input_event =
+                        input_backend_id >= 0 ? sched->events[input_backend_id][sched->cur_copy] : nullptr;
+                const size_t nbytes = ggml_nbytes(input);
+                saved.start_slot.resize(nbytes);
+                ggml_backend_sched_tp_tensor_get_to_ram(input_backend, input_event, input, saved.start_slot.data(), nbytes);
+            }
         }
 
         for (int info_split_id = 0; info_split_id < sched->n_splits; ++info_split_id) {
@@ -2622,6 +2624,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
 
                 ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
+                if (input_backend == nullptr) {
+                    continue;
+                }
                 const int input_backend_id = ggml_backend_sched_backend_id(sched, input_backend);
                 ggml_backend_event_t input_event =
                         input_backend_id >= 0 ? sched->events[input_backend_id][sched->cur_copy] : nullptr;
@@ -2795,6 +2800,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             for (int input_id = 1; input_id < split->n_inputs; input_id++) {
                 struct ggml_tensor * input = split->inputs[input_id];
                 ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
+                if (input_backend == nullptr) {
+                    continue;
+                }
                 const int input_backend_id = ggml_backend_sched_backend_id(sched, input_backend);
                 ggml_backend_event_t input_event =
                         input_backend_id >= 0 ? sched->events[input_backend_id][sched->cur_copy] : nullptr;
@@ -3285,6 +3293,9 @@ enum ggml_status ggml_backend_sched_graph_compute_async_turboprefill(
         ggml_backend_sched_t sched,
         struct ggml_cgraph * graph,
         int turboprefill_stage) {
+    if (turboprefill_stage == 0) {
+        return ggml_backend_sched_graph_compute_async(sched, graph);
+    }
 
     GGML_ASSERT(sched);
     if (!sched->is_reset && !sched->is_alloc) {

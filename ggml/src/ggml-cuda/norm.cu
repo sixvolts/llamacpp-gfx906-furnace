@@ -272,16 +272,15 @@ static __global__ void rms_norm_f32(const T *     x,
 // q8_1 of one value per lane, 32 consecutive lanes = one block: the arithmetic of quantize_q8_1
 static __device__ __forceinline__ void rms_emit_q8_1(block_q8_1 * yq, const int64_t idx, const float v) {
     float amax = fabsf(v);
-    float sum  = v;
     amax = warp_reduce_max<QK8_1>(amax);
-    sum  = warp_reduce_sum<QK8_1>(sum);
     const float  d = amax / 127.0f;
     const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
+    const int  sum = warp_reduce_sum<QK8_1>((int) q);
     const int64_t ib  = idx / QK8_1;
     const int     iqs = idx % QK8_1;
     yq[ib].qs[iqs] = q;
     if (iqs == 0) {
-        yq[ib].ds = make_half2(d, sum);
+        yq[ib].ds = make_half2(d, d * sum);
     }
 }
 

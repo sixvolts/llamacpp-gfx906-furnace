@@ -1564,7 +1564,7 @@ struct ggml_cuda_repack_route_cache {
     const ggml_tensor * ids        = nullptr;
     const void        * ids_data   = nullptr;
     size_t              ids_nbytes = 0;
-    int64_t n_tokens = 0, n_used = 0, ne02 = 0, si1 = 0, ne11 = 0;
+    int64_t n_tokens = 0, n_used = 0, ne02 = 0, si1 = 0, sis1 = 0, ne11 = 0;
     int32_t * ids_src1 = nullptr, * ids_dst = nullptr, * bounds = nullptr, * tile_off = nullptr, * tile_expert = nullptr;
     void    * route_buf = nullptr;
     size_t    cap       = 0;
@@ -1612,6 +1612,18 @@ struct ggml_cuda_repack_route_cache {
 // gate/up, the delta-net input projections) are adjacent in the graph, so a handful of
 // entries still catch the reuse while keeping the number of live buffers as small as
 // upstream's free-after-every-op scheme.
+static inline size_t ggml_cuda_tensor_span(const ggml_tensor * t) {
+    if (t == nullptr || ggml_nelements(t) == 0) {
+        return 0;
+    }
+    const size_t blck = (size_t) ggml_blck_size(t->type);
+    const size_t n0   = ((size_t) t->ne[0] + blck - 1) / blck;
+    return (n0 - 1) * t->nb[0] + ggml_type_size(t->type)
+         + (size_t) (t->ne[1] - 1) * t->nb[1]
+         + (size_t) (t->ne[2] - 1) * t->nb[2]
+         + (size_t) (t->ne[3] - 1) * t->nb[3];
+}
+
 struct ggml_cuda_q8_1_cache {
     using key_t = std::array<int64_t, 11>;
     static constexpr size_t capacity = 8;
@@ -1644,10 +1656,10 @@ struct ggml_cuda_q8_1_cache {
         if (entries.empty() || node == nullptr || node->data == nullptr) {
             return;
         }
-        const char * lo = (const char *) node->data;
-        const char * hi = lo + ggml_nbytes(node);
+        const uintptr_t lo = (uintptr_t) node->data;
+        const uintptr_t hi = lo + ggml_cuda_tensor_span(node);
         for (auto it = entries.begin(); it != entries.end(); ) {
-            if (lo < it->hi && it->lo < hi) {
+            if (lo < (uintptr_t) it->hi && (uintptr_t) it->lo < hi) {
                 it = entries.erase(it);
             } else {
                 ++it;

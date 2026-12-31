@@ -346,8 +346,8 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         auto * buft_dev = ggml_backend_buft_get_device(buft);
         if (buft_dev) {
             auto * buft_reg = ggml_backend_dev_backend_reg(buft_dev);
-            auto get_extra_fn = (ggml_backend_dev_get_extra_bufts_t)
-                ggml_backend_reg_get_proc_address(buft_reg, "ggml_backend_dev_get_extra_bufts");
+            auto get_extra_fn = buft_reg ? (ggml_backend_dev_get_extra_bufts_t)
+                ggml_backend_reg_get_proc_address(buft_reg, "ggml_backend_dev_get_extra_bufts") : nullptr;
             if (get_extra_fn) {
                 ggml_backend_buffer_type_t * extra_bufts = get_extra_fn(buft_dev);
                 while (extra_bufts && *extra_bufts) {

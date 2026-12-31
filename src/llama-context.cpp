@@ -809,7 +809,7 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
 void llama_context::sched_restore_worst_case() {
     static const bool disabled = getenv("LLAMA_NO_REALLOC_RESTORE") != nullptr;
     static const bool all      = getenv("LLAMA_REALLOC_RESTORE_ALL") != nullptr;
-    if (disabled || !sched || !memory || sched_need_reserve || (!cparams.pipeline_parallel && !all)) {
+    if (disabled || !sched || !memory || sched_need_reserve || turboprefill.stage != 0 || (!cparams.pipeline_parallel && !all)) {
         return;
     }
 
@@ -820,8 +820,9 @@ void llama_context::sched_restore_worst_case() {
 
     const int64_t t_start_us = ggml_time_us();
 
-    // the reallocation already drained every backend; wait for anything queued since
+    // the reallocation already drained every backend; wait for anything queued since across self and shared family
     ggml_backend_sched_synchronize(sched.get());
+    sched_sync_family();
 
     const auto mctx = memory->init_full();
     if (!mctx) {
@@ -2708,16 +2709,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             turboprefill_has_tokens;
 
     if (turboprefill_enabled) {
-        const llama_seq_id seq0 = batch.seq_id[0][0];
-        const llama_pos    pos0 = batch.pos[0];
-
-        for (uint32_t i = 0; i < n_tokens_all; ++i) {
-            if (batch.n_seq_id[i] != 1 || batch.seq_id[i][0] != seq0) {
-                turboprefill_single_seq = false;
-                break;
+        if (batch.n_seq_id[0] != 1) {
+            turboprefill_single_seq = false;
+        } else {
+            const llama_seq_id seq0 = batch.seq_id[0][0];
+            for (uint32_t i = 0; i < n_tokens_all; ++i) {
+                if (batch.n_seq_id[i] != 1 || batch.seq_id[i][0] != seq0) {
+                    turboprefill_single_seq = false;
+                    break;
+                }
             }
         }
 
+        const llama_pos pos0 = batch.pos[0];
         for (uint32_t i = 0; i < n_tokens_all; ++i) {
             if (batch.pos[i] != pos0 + (llama_pos) i) {
                 turboprefill_positions_contiguous = false;
@@ -2887,6 +2891,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
         if (!res) {
+            turboprefill.finish_batch();
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
             llama_pos pos_min[LLAMA_MAX_SEQ];
             for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {

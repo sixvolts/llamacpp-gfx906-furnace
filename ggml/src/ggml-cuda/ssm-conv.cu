@@ -19,8 +19,8 @@ static __device__ __forceinline__ float ssm_conv_add_tap(const float y, const fl
 template <bool apply_silu, size_t split_d_inner, size_t d_conv, bool resid = false>
 static __global__ void ssm_conv_f32(const float * src0_ptr, const float * src1_ptr,
                                     const float * bias_ptr,
-                                    const int src0_nb0, const int src0_nb1, const int src0_nb2, const int src1_nb1,
-                                    float * dst_ptr, const int dst_nb0, const int dst_nb1, const int dst_nb2,
+                                    const int64_t src0_nb0, const int64_t src0_nb1, const int64_t src0_nb2, const int64_t src1_nb1,
+                                    float * dst_ptr, const int64_t dst_nb0, const int64_t dst_nb1, const int64_t dst_nb2,
                                     const int64_t n_t, const ggml_cuda_ssm_conv_resid r = {}) {
     ggml_cuda_pdl_lc();
     const float * GGML_CUDA_RESTRICT src0 = src0_ptr;
@@ -32,13 +32,13 @@ static __global__ void ssm_conv_f32(const float * src0_ptr, const float * src1_p
     const int bidx = blockIdx.x;
     const int bidy = blockIdx.y;
 
-    const float * x_block = (const float *) ((const char *) src0 + bidx * src0_nb2 + bidy * split_d_inner * src0_nb1);
-    const float * w_block = (const float *) ((const char *) src1 + bidy * split_d_inner * src1_nb1);
-    float *       y_block = (float *) ((char *) dst + bidx * dst_nb2 + bidy * split_d_inner * dst_nb0);
+    const float * x_block = (const float *) ((const char *) src0 + (int64_t) bidx * src0_nb2 + (int64_t) bidy * split_d_inner * src0_nb1);
+    const float * w_block = (const float *) ((const char *) src1 + (int64_t) bidy * split_d_inner * src1_nb1);
+    float *       y_block = (float *) ((char *) dst + (int64_t) bidx * dst_nb2 + (int64_t) bidy * split_d_inner * dst_nb0);
 
-    const int stride_x = src0_nb1 / sizeof(float);
-    const int stride_w = src1_nb1 / sizeof(float);
-    const int stride_y = dst_nb1 / sizeof(float);
+    const int64_t stride_x = src0_nb1 / sizeof(float);
+    const int64_t stride_w = src1_nb1 / sizeof(float);
+    const int64_t stride_y = dst_nb1 / sizeof(float);
 
     float x[d_conv] = { 0.0f };
     float w[d_conv] = { 0.0f };
@@ -79,10 +79,10 @@ static __global__ void ssm_conv_f32(const float * src0_ptr, const float * src1_p
                 }
             }
             // the ADD(res, conv) and SCALE that follow, as their kernels compute them
-            const float s = r.res[(bidx*n_t + i)*r.res_stride + bidy*split_d_inner + tid] + y;
+            const float s = r.res[((int64_t) bidx*n_t + i)*r.res_stride + (int64_t) bidy*split_d_inner + tid] + y;
             y = r.scale * s + r.bias;
             if (r.res2) {
-                y = r.res2[(bidx*n_t + i)*r.res_stride + bidy*split_d_inner + tid] + y;
+                y = r.res2[((int64_t) bidx*n_t + i)*r.res_stride + (int64_t) bidy*split_d_inner + tid] + y;
             }
         }
         y_block[i * stride_y + tid] = y;
@@ -92,24 +92,24 @@ static __global__ void ssm_conv_f32(const float * src0_ptr, const float * src1_p
 template <bool apply_silu, size_t split_d_inner, size_t d_conv, int64_t split_n_t, bool resid = false>
 static __global__ void ssm_conv_long_token_f32(const float * __restrict__ src0, const float * __restrict__ src1,
                                                const float * __restrict__ bias,
-                                               const int src0_nb0, const int src0_nb1, const int src0_nb2,
-                                               const int src1_nb1, float * dst, const int dst_nb0,
-                                               const int dst_nb1, const int dst_nb2, const int64_t n_t,
+                                               const int64_t src0_nb0, const int64_t src0_nb1, const int64_t src0_nb2,
+                                               const int64_t src1_nb1, float * dst, const int64_t dst_nb0,
+                                               const int64_t dst_nb1, const int64_t dst_nb2, const int64_t n_t,
                                                const ggml_cuda_ssm_conv_resid r = {}) {
     const int tid  = threadIdx.x;
     const int bidx = blockIdx.x;
     const int bidy = blockIdx.y;
     const int bidz = blockIdx.z;
 
-    const float * x_block = (const float *) ((const char *) src0 + bidx * src0_nb2 + bidy * split_d_inner * src0_nb1 +
-                                             bidz * split_n_t * src0_nb0);
-    const float * w_block = (const float *) ((const char *) src1 + bidy * split_d_inner * src1_nb1);
+    const float * x_block = (const float *) ((const char *) src0 + (int64_t) bidx * src0_nb2 + (int64_t) bidy * split_d_inner * src0_nb1 +
+                                             (int64_t) bidz * split_n_t * src0_nb0);
+    const float * w_block = (const float *) ((const char *) src1 + (int64_t) bidy * split_d_inner * src1_nb1);
     float *       y_block =
-        (float *) ((char *) dst + bidx * dst_nb2 + bidz * split_n_t * dst_nb1 + bidy * split_d_inner * dst_nb0);
+        (float *) ((char *) dst + (int64_t) bidx * dst_nb2 + (int64_t) bidz * split_n_t * dst_nb1 + (int64_t) bidy * split_d_inner * dst_nb0);
 
-    const int stride_x = src0_nb1 / sizeof(float);
-    const int stride_w = src1_nb1 / sizeof(float);
-    const int stride_y = dst_nb1 / sizeof(float);
+    const int64_t stride_x = src0_nb1 / sizeof(float);
+    const int64_t stride_w = src1_nb1 / sizeof(float);
+    const int64_t stride_y = dst_nb1 / sizeof(float);
 
     const int64_t local_n_t = min(split_n_t, n_t - bidz * split_n_t);
     const int     n_cols    = d_conv - 1 + split_n_t;
@@ -175,9 +175,9 @@ static __global__ void ssm_conv_long_token_f32(const float * __restrict__ src0, 
 }
 
 template <bool apply_silu>
-static void ssm_conv_f32_cuda(const float * src0, const float * src1, const float * bias, const int src0_nb0, const int src0_nb1,
-                              const int src0_nb2, const int src1_nb1, float * dst, const int dst_nb0, const int dst_nb1,
-                              const int dst_nb2, const int64_t nc, const int64_t nr, const int64_t n_t,
+static void ssm_conv_f32_cuda(const float * src0, const float * src1, const float * bias, const int64_t src0_nb0, const int64_t src0_nb1,
+                              const int64_t src0_nb2, const int64_t src1_nb1, float * dst, const int64_t dst_nb0, const int64_t dst_nb1,
+                              const int64_t dst_nb2, const int64_t nc, const int64_t nr, const int64_t n_t,
                               const int64_t n_s, cudaStream_t stream, const ggml_cuda_ssm_conv_resid * resid = nullptr) {
     const int threads = 128;
     GGML_ASSERT(nr % threads == 0);

@@ -343,10 +343,11 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     const int64_t n_draft   = block_drafts - i_draft_beg;
     const int64_t n_waves   = lm_w != nullptr ? (lm_w->ne[1] + 255) / 256 : 0;
     const int64_t V_pad     = n_waves * 256;
+    const llama_model * lm_model = (model.output == nullptr && g.cparams.ctx_other != nullptr) ? llama_get_model(g.cparams.ctx_other) : &model;
     const bool no_lora_or_hdmd =
         (g.loras == nullptr || g.loras->empty()) &&
         g.hdmd == nullptr &&
-        lm_w != nullptr && model.get_w_scale(lm_w) == nullptr && model.get_w_scale(w2) == nullptr;
+        lm_w != nullptr && lm_model != nullptr && lm_model->get_w_scale(lm_w) == nullptr && model.get_w_scale(w2) == nullptr;
     const bool use_shortlist =
         k_sl > 0 &&
         g.mtp_sign_table != nullptr && g.dspark_markov_sign_table != nullptr &&

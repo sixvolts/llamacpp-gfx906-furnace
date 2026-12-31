@@ -165,7 +165,8 @@ llama_memory_recurrent::llama_memory_recurrent(
 
     // no layer passed the filter (an MTP draft context): there is no state to snapshot
     if (is_empty() && this->n_rs_seq > 0) {
-        this->n_rs_seq = 0;
+        this->n_rs_seq  = 0;
+        this->rs_replay = false;
         LLAMA_LOG_INFO("%s: disabling rollback snapshots because the memory module is empty\n", __func__);
     }
 
@@ -330,6 +331,9 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
 
             cell_dst.seq_id.erase(seq_id_dst);
             tail_dst.tail = -1;
+            if ((size_t) seq_id_dst < rs_idx.size()) {
+                rs_idx[seq_id_dst] = 0;
+            }
             if (cell_dst.seq_id.empty()) {
                 cell_dst.pos = -1;
                 cell_dst.src = -1;
@@ -341,9 +345,9 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
 
             cell_src.seq_id.insert(seq_id_dst);
             tail_dst.tail = tail_src.tail;
-            // a pending rollback of the old destination must not apply to the copied cell
+            // keep shared cell's rollback index consistent with seq_id_src
             if ((size_t) seq_id_dst < rs_idx.size()) {
-                rs_idx[seq_id_dst] = 0;
+                rs_idx[seq_id_dst] = (size_t) seq_id_src < rs_idx.size() ? rs_idx[seq_id_src] : 0;
             }
         }
     }

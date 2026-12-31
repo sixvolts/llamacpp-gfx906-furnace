@@ -1442,6 +1442,14 @@ static common_chat_params_init_fn common_chat_template_detect_params_init(const 
         return common_chat_params_init_deepseek_v3_2;
     }
 
+    // Cohere Command (Cohere2 / command-a) format detection: thinking + action-array tool calls.
+    if (src.find("<|START_ACTION|>")   != std::string::npos &&
+        src.find("<|START_THINKING|>") != std::string::npos &&
+        src.find("tool_name")          != std::string::npos) {
+        LOG_DBG("Using specialized template: Cohere2 (command-a)\n");
+        return common_chat_params_init_cohere2;
+    }
+
     // Gemma4 format detection
     if (src.find("'<|tool_call>call:'") != std::string::npos) {
         LOG_DBG("Using specialized template: Gemma4\n");
