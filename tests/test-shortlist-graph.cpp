@@ -401,6 +401,104 @@ static int run_mtp_test(const char * model_path) {
             if (ok) ok = grab_rows(ctx, { 0 }, out_nonpk);
         }
 
+        // 5. active_nonpk fallback: seq 0 (pure top_k=40) + seq 1 (top_k=10+top_p=0.9) BOTH active ->
+        //    must cleanly fall back to full LM head (no shortlist)
+        if (ok && enable_sl) {
+            llama_memory_seq_rm(mem, 0, 4, -1);
+            llama_memory_seq_rm(mem, 1, 4, -1);
+            llama_batch_ext_clear(b);
+            for (int s = 0; s < 2; ++s) {
+                const int32_t idx = llama_batch_ext_add_token(b, s, 510 + s);
+                std::array<llama_pos, 4> pos = { 4, 4, 4, 4 };
+                llama_batch_ext_set_pos(b, idx, pos.data());
+                llama_batch_ext_set_output_logits(b, idx, true);
+                llama_batch_ext_set_embd_state(b, idx, llama_embd{ seed_h.data(), 1, (size_t) n_embd });
+            }
+            fl.reset(); fl.enabled = true;
+            ok = (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b) == 0);
+            fl.enabled = false;
+            if (ok && (fl.saw_mtp_shortlist || !fl.saw_result_output)) {
+                fprintf(stderr, "FAIL [MTP active_nonpk fallback]: saw_sl=%d saw_out=%d (expected 0, 1)\n",
+                        (int) fl.saw_mtp_shortlist, (int) fl.saw_result_output);
+                ok = false;
+            }
+            if (ok) {
+                for (int r = 0; r < 2 && ok; ++r) {
+                    const float * lp = llama_get_sampled_logits_ith(ctx, r);
+                    const size_t  nl = llama_get_sampled_logits_count_ith(ctx, r);
+                    if (!lp || nl == 0 || !std::isfinite(lp[0])) {
+                        fprintf(stderr, "FAIL [MTP active_nonpk fallback]: invalid logits row %d\n", r);
+                        ok = false;
+                    }
+                }
+            }
+        }
+
+        // 6. k > 64 fallback: seq 0 switched to top_k(65) -> must fall back to full LM head
+        if (ok && enable_sl) {
+            llama_sampler * k65 = make_topk(65);
+            llama_set_sampler(ctx, 0, k65);
+            llama_sampler_free(ch[0]);
+            ch[0] = k65;
+
+            llama_memory_seq_rm(mem, 0, 4, -1);
+            llama_batch_ext_clear(b);
+            const int32_t idx = llama_batch_ext_add_token(b, 0, 520);
+            std::array<llama_pos, 4> pos = { 4, 4, 4, 4 };
+            llama_batch_ext_set_pos(b, idx, pos.data());
+            llama_batch_ext_set_output_logits(b, idx, true);
+            llama_batch_ext_set_embd_state(b, idx, llama_embd{ seed_h.data(), 1, (size_t) n_embd });
+            fl.reset(); fl.enabled = true;
+            ok = (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b) == 0);
+            fl.enabled = false;
+            if (ok && (fl.saw_mtp_shortlist || !fl.saw_result_output)) {
+                fprintf(stderr, "FAIL [MTP k=65 fallback]: saw_sl=%d saw_out=%d (expected 0, 1)\n",
+                        (int) fl.saw_mtp_shortlist, (int) fl.saw_result_output);
+                ok = false;
+            }
+            if (ok) {
+                const float * lp = llama_get_sampled_logits_ith(ctx, 0);
+                const size_t  nl = llama_get_sampled_logits_count_ith(ctx, 0);
+                if (!lp || nl != 65 || !std::isfinite(lp[0])) {
+                    fprintf(stderr, "FAIL [MTP k=65 fallback]: invalid fallback logits nl=%zu\n", nl);
+                    ok = false;
+                }
+            }
+        }
+
+        // 7. k toggle on reused context: k=10 -> k=40 -> k=10 stays on shortlist with exact row counts
+        if (ok && enable_sl) {
+            for (int32_t k_cur : { 10, 40, 10 }) {
+                llama_sampler * sk = make_topk(k_cur);
+                llama_set_sampler(ctx, 0, sk);
+                llama_sampler_free(ch[0]);
+                ch[0] = sk;
+
+                llama_memory_seq_rm(mem, 0, 4, -1);
+                llama_batch_ext_clear(b);
+                const int32_t idx = llama_batch_ext_add_token(b, 0, 500);
+                std::array<llama_pos, 4> pos = { 4, 4, 4, 4 };
+                llama_batch_ext_set_pos(b, idx, pos.data());
+                llama_batch_ext_set_output_logits(b, idx, true);
+                llama_batch_ext_set_embd_state(b, idx, llama_embd{ seed_h.data(), 1, (size_t) n_embd });
+                fl.reset(); fl.enabled = true;
+                ok = (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b) == 0);
+                fl.enabled = false;
+                if (!ok || !fl.saw_mtp_shortlist || fl.saw_result_output) {
+                    fprintf(stderr, "FAIL [MTP k_toggle k=%d]: ok=%d saw_sl=%d saw_out=%d\n",
+                            k_cur, (int) ok, (int) fl.saw_mtp_shortlist, (int) fl.saw_result_output);
+                    ok = false;
+                    break;
+                }
+                const size_t got_k = llama_get_sampled_logits_count_ith(ctx, 0);
+                if (got_k != (size_t) k_cur) {
+                    fprintf(stderr, "FAIL [MTP k_toggle k=%d]: got_k=%zu\n", k_cur, got_k);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+
         cleanup();
         return ok;
     };
@@ -655,6 +753,171 @@ static int run_dspark_test(const char * tgt_path, const char * dft_path) {
     return ok ? 0 : 1;
 }
 
+static int run_dflash2_test(const char * tgt_path, const char * dft_path) {
+    printf("=== DFlash2 shortlist graph test: %s + %s ===\n", tgt_path, dft_path);
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 999;
+    llama_model * m_tgt = llama_model_load_from_file(tgt_path, mp);
+    llama_model * m_dft = llama_model_load_from_file(dft_path, mp);
+    if (!m_tgt || !m_dft) {
+        if (m_dft) llama_model_free(m_dft);
+        if (m_tgt) llama_model_free(m_tgt);
+        fprintf(stderr, "FAIL: could not load DFlash2 models\n");
+        return 1;
+    }
+
+    const llama_vocab * vocab = llama_model_get_vocab(m_tgt);
+    const int n_vocab = vocab ? llama_vocab_n_tokens(vocab) : 0;
+    if (n_vocab <= 1) {
+        fprintf(stderr, "FAIL: invalid target vocab size %d\n", n_vocab);
+        llama_model_free(m_dft);
+        llama_model_free(m_tgt);
+        return 1;
+    }
+
+    const int n_draft_step = 7;
+    const std::string prompt = "Write a clean C++20 lock-free SPSC ring buffer with std::atomic:\n\n```cpp\n";
+    std::vector<llama_token> toks(64);
+    const int nt = llama_tokenize(vocab, prompt.c_str(), (int) prompt.size(), toks.data(), (int) toks.size(), true, true);
+    if (nt <= 0) {
+        fprintf(stderr, "FAIL: tokenize failed\n");
+        llama_model_free(m_dft);
+        llama_model_free(m_tgt);
+        return 1;
+    }
+    toks.resize((size_t) nt);
+
+    auto exec_dflash2 = [&](bool enable_sl, std::vector<llama_token> & out_draft) -> bool {
+        set_env_var("LLAMA_SPEC_NO_ADAPTIVE",      "1");
+        set_env_var("LLAMA_MTP_SIGN_SHORTLIST",    "1");
+        set_env_var("LLAMA_DFLASH_SIGN_SHORTLIST", enable_sl ? "1" : "0");
+
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 4096; cp.n_batch = 512; cp.n_ubatch = 512; cp.n_seq_max = 2;
+        cp.n_outputs_max_per_seq = 16;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        llama_context * ctx_tgt = llama_init_from_model(m_tgt, cp);
+        if (!ctx_tgt) {
+            fprintf(stderr, "FAIL: target context init failed\n");
+            return false;
+        }
+
+        eval_flags fl;
+        llama_context_params cpd = llama_context_default_params();
+        cpd.n_ctx = 4096; cpd.n_batch = 512; cpd.n_ubatch = 512; cpd.n_seq_max = 2;
+        cpd.n_outputs_max_per_seq = 16;
+        cpd.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cpd.ctx_other = ctx_tgt;
+        cpd.cb_eval = eval_cb;
+        cpd.cb_eval_user_data = &fl;
+        llama_context * ctx_dft = llama_init_from_model(m_dft, cpd);
+        if (!ctx_dft) {
+            fprintf(stderr, "FAIL: draft context init failed\n");
+            llama_free(ctx_tgt);
+            return false;
+        }
+
+        common_params_speculative sp;
+        sp.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 };
+        sp.draft.n_max   = n_draft_step;
+        sp.draft.n_min   = 0;
+        sp.draft.p_min   = 0.0f;
+        sp.draft.ctx_tgt = ctx_tgt;
+        sp.draft.ctx_dft = ctx_dft;
+        auto * spec = common_speculative_init(sp, 2);
+        if (!spec) {
+            fprintf(stderr, "FAIL: common_speculative_init failed for DFlash2\n");
+            llama_free(ctx_dft);
+            llama_free(ctx_tgt);
+            return false;
+        }
+
+        bool ok = true;
+        llama_token last_tok = 0;
+        {
+            common_batch cb(ctx_tgt);
+            for (size_t i = 0; i < toks.size(); ++i) {
+                cb.add(toks[i], (llama_pos) i, 0, i + 1 == toks.size());
+            }
+            if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, cb.get()) != 0) {
+                fprintf(stderr, "FAIL: DFlash2 target prefill failed\n");
+                ok = false;
+            } else {
+                common_speculative_process(spec, cb);
+                const float * lg = llama_get_logits_ith(ctx_tgt, (int) toks.size() - 1);
+                if (!lg) {
+                    fprintf(stderr, "FAIL: DFlash2 target logits null\n");
+                    ok = false;
+                } else {
+                    last_tok = (llama_token) (std::max_element(lg, lg + n_vocab) - lg);
+                    common_speculative_begin(spec, 0, toks);
+                }
+            }
+        }
+
+        if (ok) {
+            llama_tokens drafted;
+            auto & dp = common_speculative_get_draft_params(spec, 0);
+            dp.drafting = true;
+            dp.n_max    = n_draft_step;
+            dp.pos0     = nt;
+            dp.id_last  = last_tok;
+            dp.prompt   = &toks;
+            dp.result   = &drafted;
+            dp.temp     = 0.0f;
+
+            fl.reset(); fl.enabled = true;
+            common_speculative_draft(spec);
+            fl.enabled = false;
+
+            if (enable_sl != fl.saw_mtp_shortlist) {
+                fprintf(stderr, "FAIL [DFlash2 draft]: saw_shortlist=%d expected=%d\n",
+                        (int) fl.saw_mtp_shortlist, (int) enable_sl);
+                ok = false;
+            } else if (enable_sl && fl.saw_result_output) {
+                fprintf(stderr, "FAIL [DFlash2 draft]: saw unexpected full result_output while shortlist active\n");
+                ok = false;
+            } else if (drafted.empty()) {
+                fprintf(stderr, "FAIL [DFlash2 draft]: drafted sequence is empty\n");
+                ok = false;
+            } else {
+                out_draft = drafted;
+            }
+        }
+
+        common_speculative_free(spec);
+        llama_free(ctx_dft);
+        llama_free(ctx_tgt);
+        return ok;
+    };
+
+    std::vector<llama_token> d_sl, d_ref;
+    bool ok = exec_dflash2(true, d_sl) && exec_dflash2(false, d_ref);
+    if (ok) {
+        const size_t n_cmp = std::min(d_sl.size(), d_ref.size());
+        size_t match = 0;
+        for (size_t i = 0; i < n_cmp; ++i) {
+            if (d_sl[i] == d_ref[i]) {
+                match++;
+            }
+        }
+        printf("  [DFlash2 parity] drafted sl=%zu ref=%zu exact_match=%zu/%zu (tok0 sl=%d ref=%d)\n",
+               d_sl.size(), d_ref.size(), match, n_cmp,
+               n_cmp > 0 ? d_sl[0] : -1, n_cmp > 0 ? d_ref[0] : -1);
+        if (n_cmp == 0 || d_sl.size() != d_ref.size() || d_sl[0] != d_ref[0] || match * 10 < n_cmp * 7) {
+            fprintf(stderr, "FAIL [DFlash2 parity]: sl=%zu ref=%zu match=%zu/%zu tok0 sl=%d ref=%d\n",
+                    d_sl.size(), d_ref.size(), match, n_cmp,
+                    n_cmp > 0 ? d_sl[0] : -1, n_cmp > 0 ? d_ref[0] : -1);
+            ok = false;
+        }
+    }
+
+    llama_model_free(m_dft);
+    llama_model_free(m_tgt);
+    if (ok) printf("PASS: all DFlash2 shortlist graph checks passed!\n");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     llama_log_set([](ggml_log_level lvl, const char * txt, void *) {
         if (lvl >= GGML_LOG_LEVEL_ERROR) fprintf(stderr, "%s", txt);
@@ -666,9 +929,11 @@ int main(int argc, char ** argv) {
         rc = run_mtp_test(argv[2]);
     } else if (argc >= 4 && std::strcmp(argv[1], "dspark") == 0) {
         rc = run_dspark_test(argv[2], argv[3]);
+    } else if (argc >= 4 && std::strcmp(argv[1], "dflash2") == 0) {
+        rc = run_dflash2_test(argv[2], argv[3]);
     } else {
-        fprintf(stderr, "Usage:\n  %s mtp <model-with-mtp.gguf>\n  %s dspark <target.gguf> <dspark-draft.gguf>\n",
-                argv[0], argv[0]);
+        fprintf(stderr, "Usage:\n  %s mtp <model-with-mtp.gguf>\n  %s dspark <target.gguf> <dspark-draft.gguf>\n  %s dflash2 <target.gguf> <dflash2-draft.gguf>\n",
+                argv[0], argv[0], argv[0]);
     }
 
     llama_backend_free();

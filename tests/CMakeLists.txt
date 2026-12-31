@@ -372,10 +372,12 @@ llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
 if ((GGML_HIP OR GGML_CUDA) AND NOT GGML_BACKEND_DL)
     llama_build(test-repack-bench.cpp)
     llama_build_and_test(test-repack-host.cpp)
+    llama_build_and_test(test-repack-gcn.cpp LINK ggml)
 endif()
 
 # MTP / DFlash / DSpark bitwise shortlist internal ops (model-free) + optional GGUF graph test
 llama_build_and_test(test-mtp-shortlist.cpp LINK ggml)
+llama_build_and_test(test-furnace-core.cpp)
 llama_build(test-shortlist-graph.cpp)
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)

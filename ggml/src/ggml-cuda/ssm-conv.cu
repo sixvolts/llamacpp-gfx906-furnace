@@ -450,7 +450,9 @@ static const ggml_tensor * conv_step_concat_of(const ggml_cgraph * cgraph, const
     return cat;
 }
 
-static bool conv_step_concat_ok(const ggml_tensor * cat) {
+// structural part (graph_optimize grouping; independent of token/seq count so pp->tg keeps
+// identical node order and avoids spurious graph reallocations under GGML_SCHED_DEBUG_REALLOC)
+static bool conv_step_concat_structural_ok(const ggml_tensor * cat) {
     if (cat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(cat, 0) != 0 || cat->type != GGML_TYPE_F32 ||
             !ggml_is_contiguous(cat) || cat->src[0]->type != GGML_TYPE_F32 || cat->src[1]->type != GGML_TYPE_F32) {
         return false;
@@ -458,9 +460,14 @@ static bool conv_step_concat_ok(const ggml_tensor * cat) {
     const ggml_tensor * s0 = cat->src[0];
     const ggml_tensor * x  = cat->src[1];
     const int64_t C = s0->ne[1], ns = s0->ne[2];
-    return s0->ne[0] == 3 && x->ne[0] >= 1 && x->ne[0] <= CONV_STEP_MAX_T && ns >= 1 && ns <= CONV_STEP_MAX_SEQS &&
+    return s0->ne[0] == 3 && x->ne[0] >= 1 && ns >= 1 &&
         s0->ne[3] == 1 && x->ne[1] == C && x->ne[2] == ns && x->ne[3] == 1 && s0->nb[0] == sizeof(float) &&
         x->nb[0] % sizeof(float) == 0 && ggml_is_contiguous(s0);
+}
+
+static bool conv_step_concat_ok(const ggml_tensor * cat) {
+    return conv_step_concat_structural_ok(cat) &&
+        cat->src[1]->ne[0] <= CONV_STEP_MAX_T && cat->src[0]->ne[2] <= CONV_STEP_MAX_SEQS;
 }
 
 bool ggml_cuda_conv_state_gather_elidable(const ggml_cgraph * cgraph, const ggml_tensor * gr) {
@@ -623,7 +630,7 @@ void ggml_cuda_conv_step_graph_optimize(ggml_cgraph * cgraph) {
     }
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * cat = cgraph->nodes[i];
-        if (!conv_step_concat_ok(cat)) {
+        if (!conv_step_concat_structural_ok(cat)) {
             continue;
         }
         int last = i;

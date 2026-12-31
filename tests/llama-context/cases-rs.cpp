@@ -487,6 +487,122 @@ struct case_shared_seq_reserve : ctx_test {
     }
 };
 
+// decode, clear the memory without wiping it and decode again: the first ubatch after the clear reads zeroed states, the
+// next ones read the states in place. Compared token by token against a fresh context.
+struct case_clear : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    const char * name() const override { return "clear"; }
+
+    const char * description() const override {
+        return "decoding after a memory clear matches a fresh context";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        ctx_opts opts;
+        opts.n_ctx     = 64;
+        opts.n_batch   = 32;
+        opts.n_seq_max = 1;
+
+        llama_context_ptr ctx     = mr.ctx(opts);
+        llama_context_ptr ctx_ref = mr.ctx(opts);
+        if (!ctx || !ctx_ref) {
+            return case_result::fail();
+        }
+
+        CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, 0, 0, 16), "the prompt decode failed");
+
+        llama_memory_clear(llama_get_memory(ctx.get()), false);
+
+        for (llama_pos pos = 0; pos < 4; ++pos) {
+            const llama_token tok = gen_token(n_vocab, 0, pos);
+
+            std::vector<float> logits;
+            std::vector<float> logits_ref;
+            CTX_REQUIRE(decode_one(ctx.get(), tok, pos) && decode_one(ctx_ref.get(), tok, pos) &&
+                        get_current_logits(ctx.get(), logits) && get_current_logits(ctx_ref.get(), logits_ref),
+                    "the replay decode failed at pos " + std::to_string(pos));
+
+            const logits_diff diff = compare_logits(logits.data(), logits_ref.data(), logits.size());
+            CTX_REQUIRE(diff.nmse() <= NMSE_THRESHOLD,
+                    "decoding after a clear differs from a fresh context at pos " + std::to_string(pos) +
+                    " (nmse " + std::to_string(diff.nmse()) + ")");
+        }
+
+        return case_result::pass();
+    }
+};
+
+// Regression test for seq_cp updating recurrent rs_idx:
+// establishes a non-zero rs_idx via n_rs_seq > 0 + partial rollback, then verifies:
+//   1. seq_cp(populated -> dst) copies non-zero rs_idx so dst continues cleanly at the rolled-back pos
+//   2. seq_cp(empty -> populated) resets dst's non-zero rs_idx back to 0 (matching a fresh context)
+struct case_seq_cp_rs_idx : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    const char * name() const override { return "seq_cp_rs_idx"; }
+
+    const char * description() const override {
+        return "seq_cp from empty or rolled-back seq keeps recurrent rs_idx coherent";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        ctx_opts opts;
+        opts.n_ctx     = 64;
+        opts.n_batch   = 32;
+        opts.n_seq_max = 4;
+        opts.n_rs_seq  = 8;
+
+        llama_context_ptr ctx     = mr.ctx(opts);
+        llama_context_ptr ctx_rb  = mr.ctx(opts);
+        llama_context_ptr ctx_ref = mr.ctx(opts);
+        if (!ctx || !ctx_rb || !ctx_ref) {
+            return case_result::fail();
+        }
+        if (llama_n_rs_seq(ctx.get()) < 2) {
+            return case_result::skip("n_rs_seq < 2");
+        }
+
+        // Decode 8 tokens on seq 1 and roll back [6, 8) so rs_idx[1] becomes non-zero
+        CTX_REQUIRE(decode_gen(ctx.get(),    n_vocab, 1, 0, 8), "initial seq 1 decode failed");
+        CTX_REQUIRE(decode_gen(ctx_rb.get(), n_vocab, 1, 0, 6), "reference prefix decode failed");
+        CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx.get()), 1, 6, -1), "seq 1 rollback failed");
+
+        // 1. Copy rolled-back seq 1 (non-zero rs_idx) -> seq 0 and verify seq 0 matches ctx_rb at pos 6
+        llama_memory_seq_cp(llama_get_memory(ctx.get()), 1, 0, -1, -1);
+        const llama_token next_tok = gen_token(n_vocab, 0, 6);
+        std::vector<float> l0, l_rb;
+        CTX_REQUIRE(decode_one(ctx.get(), next_tok, 6, 0) && decode_one(ctx_rb.get(), next_tok, 6, 1) &&
+                    get_current_logits(ctx.get(), l0) && get_current_logits(ctx_rb.get(), l_rb),
+                "decode after rolled-back seq_cp failed");
+        {
+            const logits_diff diff = compare_logits(l0.data(), l_rb.data(), l0.size());
+            CTX_REQUIRE(diff.nmse() <= NMSE_THRESHOLD,
+                    "seq 0 after rolled-back seq_cp differs from reference (nmse " + std::to_string(diff.nmse()) + ")");
+        }
+
+        // 2. Copy empty seq 2 -> seq 1 (which had non-zero rs_idx) and verify seq 1 matches fresh ctx_ref
+        llama_memory_seq_cp(llama_get_memory(ctx.get()), 2, 1, -1, -1);
+        for (llama_pos pos = 0; pos < 3; ++pos) {
+            const llama_token tok = gen_token(n_vocab, 1, pos);
+            std::vector<float> logits, logits_ref;
+            CTX_REQUIRE(decode_one(ctx.get(), tok, pos, 1) && decode_one(ctx_ref.get(), tok, pos, 0) &&
+                        get_current_logits(ctx.get(), logits) && get_current_logits(ctx_ref.get(), logits_ref),
+                    "decode after empty seq_cp failed at pos " + std::to_string(pos));
+            const logits_diff diff = compare_logits(logits.data(), logits_ref.data(), logits.size());
+            CTX_REQUIRE(diff.nmse() <= NMSE_THRESHOLD,
+                    "seq 1 after empty seq_cp differs from fresh context at pos " + std::to_string(pos) +
+                    " (nmse " + std::to_string(diff.nmse()) + ")");
+        }
+
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_rs_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -494,6 +610,8 @@ std::vector<ctx_test_ptr> make_rs_cases() {
     cases.push_back(std::make_unique<case_rollback_bound>());
     cases.push_back(std::make_unique<case_multi_seq_split_replay>());
     cases.push_back(std::make_unique<case_shared_seq_reserve>());
+    cases.push_back(std::make_unique<case_clear>());
+    cases.push_back(std::make_unique<case_seq_cp_rs_idx>());
 
     return cases;
 }

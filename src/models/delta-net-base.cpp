@@ -69,11 +69,9 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
     conv_states = ggml_reshape_3d(ctx0, conv_states, conv_kernel_size - 1, conv_channels, n_seqs);
     cb(conv_states, "conv_states_reshaped", il);
 
-    // for a single token the transpose does not change the data layout, so a reshape avoids a non-contiguous view;
-    // for ne[1] > 1 keep the transpose view so MI50's conv_step_concat_f32 x_alias fusion stays active
-    qkv_mixed = qkv_mixed->ne[1] == 1 && qkv_mixed->ne[3] == 1 && ggml_is_contiguous(qkv_mixed)
-        ? ggml_reshape_3d(ctx0, qkv_mixed, 1, qkv_mixed->ne[0], qkv_mixed->ne[2])
-        : ggml_transpose(ctx0, qkv_mixed);
+    // keep a uniform transpose view across pp and tg so MI50's conv_step_concat_f32 x_alias fusion
+    // stays active and pp->tg does not change op topology at identical node count (GGML_SCHED_DEBUG_REALLOC)
+    qkv_mixed = ggml_transpose(ctx0, qkv_mixed);
     cb(qkv_mixed, "qkv_mixed_transposed", il);
 
     ggml_tensor * conv_input = ggml_concat(ctx0, conv_states, qkv_mixed, 0);
