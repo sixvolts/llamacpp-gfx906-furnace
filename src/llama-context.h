@@ -560,7 +560,8 @@ private:
     // MTP 1-bit sign shortlist table on model.dev_output(): I32 [V_pad, K/32 + 1]
     ggml_context_ptr        ctx_mtp_sign;
     ggml_backend_buffer_ptr buf_mtp_sign;
-    ggml_tensor *           mtp_sign_table = nullptr;
+    ggml_tensor *           mtp_sign_table    = nullptr;
+    bool                    mtp_sign_hadamard = false;
 
     // DSpark 2-bit Markov shortlist table on same device: I32 [V_pad, 2*(R/32) + 3]
     ggml_context_ptr        ctx_dspark_markov;

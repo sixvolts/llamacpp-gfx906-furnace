@@ -156,12 +156,88 @@ static void cpu_quant_x_3bit(
     }
 }
 
+// Reference orthogonal Hadamard rotation mirroring mtp-shortlist.cu (1-round pow2 or 2-round involution)
+static constexpr uint32_t TEST_HAD_SEED1 = 0x504F5053u;
+static constexpr uint32_t TEST_HAD_SEED2 = 0x49455645u;
+
+static float cpu_hadamard_sign(int idx, uint32_t seed) {
+    uint32_t z = ((uint32_t) idx ^ seed) + 0x9E3779B9u;
+    z = (z ^ (z >> 16)) * 0x85EBCA6Bu;
+    z = (z ^ (z >> 13)) * 0xC2B2AE35u;
+    z = z ^ (z >> 16);
+    return (z & 1u) ? 1.0f : -1.0f;
+}
+
+static void cpu_fwht_blocks_inplace(float * v, int64_t K, int64_t block) {
+    const float inv_sqrt = 1.0f / std::sqrt((float) block);
+    for (int64_t b = 0; b < K; b += block) {
+        float * x = v + b;
+        for (int64_t h = 1; h < block; h <<= 1) {
+            for (int64_t i = 0; i < block; i += (h << 1)) {
+                for (int64_t j = 0; j < h; ++j) {
+                    const float a = x[i + j];
+                    const float c = x[i + j + h];
+                    x[i + j]     = a + c;
+                    x[i + j + h] = a - c;
+                }
+            }
+        }
+        for (int64_t i = 0; i < block; ++i) {
+            x[i] *= inv_sqrt;
+        }
+    }
+}
+
+static void cpu_hadamard_rotate_row(const float * src, float * dst, int64_t K) {
+    float ma = 0.0f;
+    for (int64_t c = 0; c < K; ++c) {
+        if (std::isfinite(src[c])) {
+            ma = std::max(ma, std::fabs(src[c]));
+        }
+    }
+    float sd = 1.0f, inv_sd = 1.0f;
+    if (ma > 1e30f) {
+        sd = 1e-20f;
+        inv_sd = 1e20f;
+    } else if (ma > 0.0f && ma < 1e-20f) {
+        sd = 1e20f;
+        inv_sd = 1e-20f;
+    }
+    for (int64_t c = 0; c < K; ++c) {
+        dst[c] = std::isfinite(src[c]) ? ((src[c] * sd) * cpu_hadamard_sign((int) c, TEST_HAD_SEED1)) : 0.0f;
+    }
+    const int64_t block  = (int64_t)((uint32_t) K & (uint32_t)(-(uint32_t) K));
+    const int64_t n_blks = K / block;
+    cpu_fwht_blocks_inplace(dst, K, block);
+    if (n_blks > 1) {
+        for (int64_t b = 0; b < n_blks; ++b) {
+            for (int64_t i = 0; i < block; ++i) {
+                int64_t r  = (i % n_blks) - b;
+                int64_t b2 = (r < 0) ? (r + n_blks) : r;
+                if (b < b2) {
+                    std::swap(dst[b * block + i], dst[b2 * block + i]);
+                }
+            }
+        }
+        for (int64_t c = 0; c < K; ++c) {
+            dst[c] *= cpu_hadamard_sign((int) c, TEST_HAD_SEED2);
+        }
+        cpu_fwht_blocks_inplace(dst, K, block);
+    }
+    if (inv_sd != 1.0f) {
+        for (int64_t c = 0; c < K; ++c) {
+            dst[c] *= inv_sd;
+        }
+    }
+}
+
 // ----------------------------------------------------------------------------
-// Test 1: mtp_sign_build (canonical + repacked Q4_K / Q6_K / Q8_0)
+// Test 1: mtp_sign_build (canonical + repacked Q4_K / Q6_K / Q8_0, unrotated + Hadamard)
 // ----------------------------------------------------------------------------
 static test_result test_sign_build(
         ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err,
-        ggml_type w_type, int64_t K, int64_t V, ggml_backend_buffer_type_t w_buft) {
+        ggml_type w_type, int64_t K, int64_t V, ggml_backend_buffer_type_t w_buft,
+        bool use_hadamard = false) {
     const int64_t n_waves = (V + ROWS_PER_WAVE - 1) / ROWS_PER_WAVE;
     const int64_t V_pad   = n_waves * ROWS_PER_WAVE;
     const int64_t n_words = K / 32;
@@ -198,6 +274,7 @@ static test_result test_sign_build(
     ggml_tensor * op = ggml_custom_4d(
         ctx_g.get(), GGML_TYPE_I32, V_pad, n_words + 1, 1, 1,
         args, 1, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_build"));
+    op->op_params[GGML_INTERNAL_OP_PARAMS + 0] = use_hadamard ? 1 : 0;
     if (!ggml_backend_dev_supports_op(dev, op)) {
         return TEST_NOT_SUPPORTED;
     }
@@ -235,7 +312,14 @@ static test_result test_sign_build(
             }
             continue;
         }
-        const float * wp = w_deq.data() + (size_t) row * K;
+        const float * wp_raw = w_deq.data() + (size_t) row * K;
+        std::vector<float> w_rot;
+        const float * wp = wp_raw;
+        if (use_hadamard) {
+            w_rot.resize((size_t) K);
+            cpu_hadamard_rotate_row(wp_raw, w_rot.data(), K);
+            wp = w_rot.data();
+        }
         double abs_sum = 0.0;
         for (int64_t wi = 0; wi < n_words; ++wi) {
             uint32_t expected = 0u;
@@ -280,7 +364,8 @@ static test_result test_sign_build(
 // ----------------------------------------------------------------------------
 static test_result test_sign_shortlist(
         ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err,
-        int64_t K, int64_t V, int64_t V_limit, int64_t N, int32_t k_per_wave, int32_t max_active_words) {
+        int64_t K, int64_t V, int64_t V_limit, int64_t N, int32_t k_per_wave, int32_t max_active_words,
+        bool use_hadamard = false) {
     const int64_t n_waves = (V + ROWS_PER_WAVE - 1) / ROWS_PER_WAVE;
     const int64_t V_pad   = n_waves * ROWS_PER_WAVE;
     const int64_t n_words = K / 32;
@@ -363,6 +448,7 @@ static test_result test_sign_shortlist(
     ggml_tensor * tbl = ggml_custom_4d(
         ctx_g.get(), GGML_TYPE_I32, V_pad, n_words + 1, 1, 1,
         b_args, 1, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_build"));
+    tbl->op_params[GGML_INTERNAL_OP_PARAMS + 0] = use_hadamard ? 1 : 0;
     ggml_tensor * s_args[2] = { tbl, x };
     ggml_tensor * ids = ggml_custom_4d(
         ctx_g.get(), GGML_TYPE_I32, M, N, 1, 1,
@@ -370,6 +456,7 @@ static test_result test_sign_shortlist(
     ids->op_params[GGML_INTERNAL_OP_PARAMS + 0] = (int32_t) V_limit;
     ids->op_params[GGML_INTERNAL_OP_PARAMS + 1] = k_per_wave;
     ids->op_params[GGML_INTERNAL_OP_PARAMS + 2] = max_active_words;
+    ids->op_params[GGML_INTERNAL_OP_PARAMS + 3] = use_hadamard ? 1 : 0;
 
     if (!ggml_backend_dev_supports_op(dev, tbl) || !ggml_backend_dev_supports_op(dev, ids)) {
         return TEST_NOT_SUPPORTED;
@@ -434,11 +521,11 @@ static test_result test_sign_shortlist(
         }
     }
 
-    // Adversarial x: zero row, tiny row (1e-25), huge row (1e25), NaN/+inf/-inf mixed with finite
+        // Adversarial x: zero row, tiny row (1e-25), huge row (1e32 triggers FWHT overflow guard), NaN/+inf/-inf mixed with finite
     if (N >= 4) {
         std::vector<float> x_adv((size_t) N * K, 0.0f);
         for (int64_t c = 0; c < K; ++c) x_adv[(size_t) 1 * K + c] = 1e-25f * x_f32[(size_t) 1 * K + c];
-        for (int64_t c = 0; c < K; ++c) x_adv[(size_t) 2 * K + c] = 1e25f  * x_f32[(size_t) 2 * K + c];
+        for (int64_t c = 0; c < K; ++c) x_adv[(size_t) 2 * K + c] = 1e32f  * x_f32[(size_t) 2 * K + c];
         for (int64_t c = 0; c < K; ++c) {
             if (c % 17 == 0)      x_adv[(size_t) 3 * K + c] = std::numeric_limits<float>::quiet_NaN();
             else if (c % 17 == 1) x_adv[(size_t) 3 * K + c] = std::numeric_limits<float>::infinity();
@@ -855,7 +942,8 @@ static test_result test_dspark_markov_build(
 // ----------------------------------------------------------------------------
 static test_result test_dspark_joint_pipeline(
         ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err,
-        int64_t K, int64_t R, int64_t V_out, int64_t V_m2, int64_t N, int32_t k_pw = 2) {
+        int64_t K, int64_t R, int64_t V_out, int64_t V_m2, int64_t N, int32_t k_pw = 2,
+        bool use_hadamard = false) {
     const int64_t n_waves = (V_out + ROWS_PER_WAVE - 1) / ROWS_PER_WAVE;
     const int64_t V_pad   = n_waves * ROWS_PER_WAVE;
     const int64_t n_words = K / 32;
@@ -944,6 +1032,7 @@ static test_result test_dspark_joint_pipeline(
     ggml_tensor * sign_tbl = ggml_custom_4d(
         ctx_g.get(), GGML_TYPE_I32, V_pad, n_words + 1, 1, 1,
         b1_args, 1, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_build"));
+    sign_tbl->op_params[GGML_INTERNAL_OP_PARAMS + 0] = use_hadamard ? 1 : 0;
 
     ggml_tensor * b2_args[2] = { t_wm2, t_bm2 };
     ggml_tensor * markov_tbl = ggml_custom_4d(
@@ -954,6 +1043,7 @@ static test_result test_dspark_joint_pipeline(
     ggml_tensor * approx_base = ggml_custom_4d(
         ctx_g.get(), GGML_TYPE_F16, V_pad, N, 1, 1,
         sc_args, 2, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_scores"));
+    approx_base->op_params[GGML_INTERNAL_OP_PARAMS + 0] = use_hadamard ? 1 : 0;
 
     ggml_tensor * j_args[3] = { markov_tbl, t_m, approx_base };
     ggml_tensor * sl_ids = ggml_custom_4d(
@@ -1017,10 +1107,23 @@ static test_result test_dspark_joint_pipeline(
     // 1. Verify approx_base matches CPU calibrated 3-bit score across ALL rows 0..N-1
     std::vector<ggml_fp16_t> ab_h((size_t) V_pad * N);
     ggml_backend_tensor_get(approx_base, ab_h.data(), 0, ab_h.size() * sizeof(ggml_fp16_t));
+    std::vector<float> w_out_ref = w_out_deq;
+    if (use_hadamard) {
+        for (int64_t v = 0; v < V_out; ++v) {
+            cpu_hadamard_rotate_row(w_out_deq.data() + (size_t) v * K, w_out_ref.data() + (size_t) v * K, K);
+        }
+    }
     for (int64_t r = 0; r < N; ++r) {
+        std::vector<float> x_rot;
+        const float * xr = x_f32.data() + (size_t) r * K;
+        if (use_hadamard) {
+            x_rot.resize((size_t) K);
+            cpu_hadamard_rotate_row(xr, x_rot.data(), K);
+            xr = x_rot.data();
+        }
         std::vector<int8_t> qx;
         float qu = 0.0f;
-        cpu_quant_x_3bit(x_f32.data() + (size_t) r * K, K, qx, qu);
+        cpu_quant_x_3bit(xr, K, qx, qu);
         float max_ab_err = 0.0f;
         for (int64_t slot = 0; slot < V_pad; ++slot) {
             const int64_t wave  = slot >> 8;
@@ -1038,7 +1141,7 @@ static test_result test_dspark_joint_pipeline(
                 }
                 continue;
             }
-            const float * wp = w_out_deq.data() + (size_t) row * K;
+            const float * wp = w_out_ref.data() + (size_t) row * K;
             int idot = 0;
             double abs_sum = 0.0;
             for (int64_t c = 0; c < K; ++c) {
@@ -1209,8 +1312,12 @@ static test_result test_negative_supports(
         ggml_tensor * wq8_small = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, 256, 128);
         ggml_tensor * a3[1] = { wq8_small };
         if (!expect_false("sign_build V<256", ggml_custom_4d(ctx.get(), GGML_TYPE_I32, 256, 9, 1, 1, a3, 1, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_build")))) return TEST_FAIL;
+
+        ggml_tensor * op_bad_had = ggml_custom_4d(ctx.get(), GGML_TYPE_I32, 512, 9, 1, 1, ok_args, 1, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_build"));
+        op_bad_had->op_params[GGML_INTERNAL_OP_PARAMS + 0] = 2;
+        if (!expect_false("sign_build bad use_hadamard=2", op_bad_had)) return TEST_FAIL;
     }
-    // 2. mtp_sign_shortlist: V_limit > V_pad, invalid k_per_wave=3
+    // 2. mtp_sign_shortlist: V_limit > V_pad, invalid k_per_wave=3, bad use_hadamard
     {
         ggml_tensor * tbl = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 512, 9);
         ggml_tensor * x   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 256, 1);
@@ -1224,6 +1331,12 @@ static test_result test_negative_supports(
         op2->op_params[GGML_INTERNAL_OP_PARAMS + 0] = 512;
         op2->op_params[GGML_INTERNAL_OP_PARAMS + 1] = 3;
         if (!expect_false("sign_shortlist k_per_wave=3", op2)) return TEST_FAIL;
+
+        ggml_tensor * op3 = ggml_custom_4d(ctx.get(), GGML_TYPE_I32, 4, 1, 1, 1, a, 2, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_shortlist"));
+        op3->op_params[GGML_INTERNAL_OP_PARAMS + 0] = 512;
+        op3->op_params[GGML_INTERNAL_OP_PARAMS + 1] = 2;
+        op3->op_params[GGML_INTERNAL_OP_PARAMS + 3] = -1;
+        if (!expect_false("sign_shortlist bad use_hadamard=-1", op3)) return TEST_FAIL;
     }
     // 3. mtp_gather_gemv: unaligned x view_offs
     {
@@ -1283,6 +1396,9 @@ static test_result test_negative_supports(
         ggml_tensor * a[2] = { tbl, x };
         if (!expect_false("sign_scores F32 dst", ggml_custom_4d(ctx.get(), GGML_TYPE_F32, 512, 1, 1, 1, a, 2, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_scores")))) return TEST_FAIL;
         if (!expect_false("sign_scores bad V_pad", ggml_custom_4d(ctx.get(), GGML_TYPE_F16, 256, 1, 1, 1, a, 2, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_scores")))) return TEST_FAIL;
+        ggml_tensor * op_bh = ggml_custom_4d(ctx.get(), GGML_TYPE_F16, 512, 1, 1, 1, a, 2, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_scores"));
+        op_bh->op_params[GGML_INTERNAL_OP_PARAMS + 0] = 2;
+        if (!expect_false("sign_scores bad use_hadamard=2", op_bh)) return TEST_FAIL;
     }
     // 8. dspark_joint_shortlist: V_limit > V_pad, wrong base type (F32), bad k_per_wave=3
     {
@@ -1362,11 +1478,59 @@ int main(void) {
                 }
             }
         }
-        // Specialized Inkling-2-Mini K=2304 (72 words)
+        // Specialized Inkling-2-Mini K=2304 (72 words) + Hadamard build tests (canonical + repacked, pow2 & 2-round)
         tests.push_back({
             "sign_build canonical Q8_0 K=2304 V=1100",
             [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
                 return test_sign_build(b, d, e, GGML_TYPE_Q8_0, 2304, 1100, dev_buft);
+            }
+        });
+        for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
+            tests.push_back({
+                std::string("sign_build Hadamard canonical ") + ggml_type_name(t) + " K=768 V=1100 (2-round)",
+                [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                    return test_sign_build(b, d, e, t, 768, 1100, dev_buft, true);
+                }
+            });
+            if (repack_buft) {
+                tests.push_back({
+                    std::string("sign_build Hadamard repacked ") + ggml_type_name(t) + " K=768 V=1100 (2-round)",
+                    [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                        return test_sign_build(b, d, e, t, 768, 1100, repack_buft, true);
+                    }
+                });
+                if (t == GGML_TYPE_Q4_K) {
+                    tests.push_back({
+                        "sign_build Hadamard repacked q4_K K=512 V=2101 (nsp+align4)",
+                        [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                            return test_sign_build(b, d, e, t, 512, 2101, repack_buft, true);
+                        }
+                    });
+                }
+            }
+        }
+        tests.push_back({
+            "sign_build Hadamard canonical Q8_0 K=96 V=600 (block=32, 2-round)",
+            [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                return test_sign_build(b, d, e, GGML_TYPE_Q8_0, 96, 600, dev_buft, true);
+            }
+        });
+        tests.push_back({
+            "sign_build Hadamard canonical Q8_0 K=2048 V=1100 (1-round pow2)",
+            [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                return test_sign_build(b, d, e, GGML_TYPE_Q8_0, 2048, 1100, dev_buft, true);
+            }
+        });
+        tests.push_back({
+            "sign_build Hadamard canonical Q8_0 K=2304 V=1100 (2-round Inkling)",
+            [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                return test_sign_build(b, d, e, GGML_TYPE_Q8_0, 2304, 1100, dev_buft, true);
+            }
+        });
+        tests.push_back({
+            "sign_build Hadamard canonical Q8_0 K=8192 V=512 (max 32 KiB LDS)",
+            [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                return test_sign_build(b, d, e, GGML_TYPE_Q8_0, 8192, 512, dev_buft, true);
             }
         });
 
@@ -1396,6 +1560,24 @@ int main(void) {
             "sign_shortlist dynamic-cap K=3072 max_words=48 V=2048 N=4",
             [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
                 return test_sign_shortlist(b, d, e, 3072, 2048, 2048, 4, 2, 48);
+            }
+        });
+        tests.push_back({
+            "sign_shortlist Hadamard pow2 K=512 V=2100 V_lim=2000 k=2 N=9",
+            [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                return test_sign_shortlist(b, d, e, 512, 2100, 2000, 9, 2, 0, true);
+            }
+        });
+        tests.push_back({
+            "sign_shortlist Hadamard 2-round K=2304 (fixed 72w) V=2100 V_lim=2000 k=2 N=4",
+            [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                return test_sign_shortlist(b, d, e, 2304, 2100, 2000, 4, 2, 0, true);
+            }
+        });
+        tests.push_back({
+            "sign_shortlist Hadamard max-LDS K=8192 V=1024 V_lim=1000 k=2 N=4",
+            [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                return test_sign_shortlist(b, d, e, 8192, 1024, 1000, 4, 2, 0, true);
             }
         });
 
@@ -1474,6 +1656,18 @@ int main(void) {
             "dspark_joint_pipeline K=2304 (fixed 72w) R=64 (generic R) V_out=2100 V_m2=2000 k=1 N=4",
             [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
                 return test_dspark_joint_pipeline(b, d, e, 2304, 64, 2100, 2000, 4, 1);
+            }
+        });
+        tests.push_back({
+            "dspark_joint_pipeline Hadamard pow2 K=512 R=256 V_out=2100 V_m2=2000 k=2 N=4",
+            [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                return test_dspark_joint_pipeline(b, d, e, 512, 256, 2100, 2000, 4, 2, true);
+            }
+        });
+        tests.push_back({
+            "dspark_joint_pipeline Hadamard 2-round K=2304 (fixed 72w) R=256 V_out=2100 V_m2=2000 k=2 N=4",
+            [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                return test_dspark_joint_pipeline(b, d, e, 2304, 256, 2100, 2000, 4, 2, true);
             }
         });
 

@@ -1779,6 +1779,7 @@ bool llama_context::h_nextn_dev_alloc() {
 
 void llama_context::mtp_sign_table_init() {
     mtp_sign_table = nullptr;
+    mtp_sign_hadamard = false;
     buf_mtp_sign.reset();
     ctx_mtp_sign.reset();
     dspark_markov_sign_table = nullptr;
@@ -1879,10 +1880,14 @@ void llama_context::mtp_sign_table_init() {
     if (!tmp_ctx) {
         return;
     }
+    const char * env_hadamard = std::getenv("LLAMA_MTP_SIGN_HADAMARD");
+    const bool use_hadamard = (env_hadamard == nullptr || std::strcmp(env_hadamard, "0") != 0);
+
     ggml_tensor * build_args[1] = { w_out };
     ggml_tensor * build_op = ggml_custom_4d(
         tmp_ctx.get(), GGML_TYPE_I32, V_pad, n_words + 1, 1, 1,
         build_args, 1, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_build"));
+    build_op->op_params[GGML_INTERNAL_OP_PARAMS + 0] = use_hadamard ? 1 : 0;
     if (!ggml_backend_dev_supports_op(dev, build_op)) {
         return;
     }
@@ -1979,8 +1984,10 @@ void llama_context::mtp_sign_table_init() {
         return;
     }
 
-    LLAMA_LOG_INFO("%s: built MTP 1-bit sign shortlist table [%" PRId64 ", %" PRId64 "] (%.1f MiB) on %s in %.2f ms\n",
-            __func__, V_pad, n_words + 1,
+    mtp_sign_hadamard = use_hadamard;
+
+    LLAMA_LOG_INFO("%s: built MTP 1-bit sign shortlist table%s [%" PRId64 ", %" PRId64 "] (%.1f MiB) on %s in %.2f ms\n",
+            __func__, use_hadamard ? " (Hadamard)" : "", V_pad, n_words + 1,
             (double) ggml_nbytes(mtp_sign_table) / (1024.0 * 1024.0),
             ggml_backend_dev_name(dev),
             (double) (t1 - t0) / 1000.0);
@@ -1988,6 +1995,7 @@ void llama_context::mtp_sign_table_init() {
     if (is_dspark) {
         auto drop_both = [&]() {
             mtp_sign_table = nullptr;
+            mtp_sign_hadamard = false;
             buf_mtp_sign.reset();
             ctx_mtp_sign.reset();
             dspark_markov_sign_table = nullptr;
@@ -3599,6 +3607,7 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.mtp_sign_table =*/ mtp_sign_table,
+        /*.mtp_sign_hadamard =*/ mtp_sign_hadamard,
         /*.dspark_markov_sign_table =*/ dspark_markov_sign_table,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,

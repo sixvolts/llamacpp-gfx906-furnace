@@ -1784,6 +1784,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
     mtp_sign_table   (params.mtp_sign_table),
+    mtp_sign_hadamard(params.mtp_sign_hadamard),
     dspark_markov_sign_table(params.dspark_markov_sign_table),
     samplers         (params.samplers),
     cb_func          (params.cb),
@@ -4674,8 +4675,9 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_graph_context::build_shortlist_topk(
         return 2;
     }();
 
-    // Dynamic batch X-word cap: 80 words (2560 dims) for MTP/DFlash1 (k_top <= 10),
-    // 128 words (4096 dims) for DFlash2 selector (k_top > 10) to preserve Top-16 coverage.
+    // Dynamic batch X-word cap: disabled (0 = full K) when Hadamard rotation is active because
+    // orthogonal FWHT intentionally spreads activation energy uniformly across all K coordinates;
+    // otherwise 80 words (2560 dims) for MTP/DFlash1 (k_top <= 10) or 128 words (4096 dims) for DFlash2 (k_top > 10).
     static const int32_t env_max_words = []() -> int32_t {
         if (const char * env_max_k = std::getenv("LLAMA_MTP_SHORTLIST_MAX_K")) {
             const int mk = std::atoi(env_max_k);
@@ -4683,7 +4685,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_graph_context::build_shortlist_topk(
         }
         return -1;
     }();
-    const int32_t max_active_words = (env_max_words >= 0) ? env_max_words : ((k_top > 10) ? 128 : 80);
+    const int32_t max_active_words = (env_max_words >= 0) ? env_max_words : (mtp_sign_hadamard ? 0 : ((k_top > 10) ? 128 : 80));
 
     const int64_t V_table = w->ne[1];
     const int64_t V_limit = (n_vocab_limit > 0 && n_vocab_limit < V_table) ? n_vocab_limit : V_table;
@@ -4698,6 +4700,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_graph_context::build_shortlist_topk(
     shortlist_ids->op_params[GGML_INTERNAL_OP_PARAMS + 0] = (int32_t) V_limit;
     shortlist_ids->op_params[GGML_INTERNAL_OP_PARAMS + 1] = k_per_wave;
     shortlist_ids->op_params[GGML_INTERNAL_OP_PARAMS + 2] = max_active_words;
+    shortlist_ids->op_params[GGML_INTERNAL_OP_PARAMS + 3] = mtp_sign_hadamard ? 1 : 0;
     ggml_set_name(shortlist_ids, "mtp_shortlist_ids");
 
     ggml_tensor * s2_args[3] = { w, x, shortlist_ids };
@@ -4891,6 +4894,7 @@ ggml_tensor * llm_graph_context::build_mtp_sign_scores(ggml_tensor * x) const {
     ggml_tensor * scores = ggml_custom_4d(
         ctx0, GGML_TYPE_F16, V_pad, n_rows, 1, 1,
         args, 2, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_scores"));
+    scores->op_params[GGML_INTERNAL_OP_PARAMS + 0] = mtp_sign_hadamard ? 1 : 0;
     ggml_set_name(scores, "dspark_approx_base");
     return scores;
 }
