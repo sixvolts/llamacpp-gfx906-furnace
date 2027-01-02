@@ -4687,11 +4687,36 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_graph_context::build_shortlist_topk(
     }();
     const int32_t max_active_words = (env_max_words >= 0) ? env_max_words : (mtp_sign_hadamard ? 0 : ((k_top > 10) ? 128 : 80));
 
+    // Activation bit-width for Stage-1 Hadamard full-K shortlist:
+    //   LLAMA_MTP_SHORTLIST_ACT_BITS=1|2|3 forces fixed bit-width; 0 (default) is N-adaptive:
+    //     N <= 2            -> 3b @ 2.40*sigma (bandwidth-bound, max recall)
+    //     N >= 3 && k_top=1 -> 1b XNOR-POPCNT  (compute-bound, ~100% top-1 recall under Hadamard)
+    //     N >= 3 && k_top>1 -> 2b @ 1.96*sigma (compute-bound, preserves top-40 overlap)
+    static const int32_t env_act_bits = []() -> int32_t {
+        if (const char * env_ab = std::getenv("LLAMA_MTP_SHORTLIST_ACT_BITS")) {
+            const int v = std::atoi(env_ab);
+            if (v >= 0 && v <= 3) {
+                return v;
+            }
+        }
+        return 0;
+    }();
+
     const int64_t V_table = w->ne[1];
     const int64_t V_limit = (n_vocab_limit > 0 && n_vocab_limit < V_table) ? n_vocab_limit : V_table;
     const int64_t n_waves = (V_table + 255) / 256;
     const int64_t M       = n_waves * k_per_wave;
     const int64_t n_rows  = x->ne[1];
+    const int64_t n_words = w->ne[0] / 32;
+    const bool    full_k_hadamard = mtp_sign_hadamard && (max_active_words == 0 || max_active_words >= n_words);
+    int32_t act_bits = 3;
+    if (full_k_hadamard) {
+        if (env_act_bits > 0) {
+            act_bits = env_act_bits;
+        } else if (n_rows >= 3) {
+            act_bits = (k_top == 1) ? 1 : 2;
+        }
+    }
 
     ggml_tensor * s1_args[2] = { mtp_sign_table, x };
     ggml_tensor * shortlist_ids = ggml_custom_4d(
@@ -4701,6 +4726,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_graph_context::build_shortlist_topk(
     shortlist_ids->op_params[GGML_INTERNAL_OP_PARAMS + 1] = k_per_wave;
     shortlist_ids->op_params[GGML_INTERNAL_OP_PARAMS + 2] = max_active_words;
     shortlist_ids->op_params[GGML_INTERNAL_OP_PARAMS + 3] = mtp_sign_hadamard ? 1 : 0;
+    shortlist_ids->op_params[GGML_INTERNAL_OP_PARAMS + 4] = act_bits;
     ggml_set_name(shortlist_ids, "mtp_shortlist_ids");
 
     ggml_tensor * s2_args[3] = { w, x, shortlist_ids };
@@ -4895,6 +4921,7 @@ ggml_tensor * llm_graph_context::build_mtp_sign_scores(ggml_tensor * x) const {
         ctx0, GGML_TYPE_F16, V_pad, n_rows, 1, 1,
         args, 2, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_scores"));
     scores->op_params[GGML_INTERNAL_OP_PARAMS + 0] = mtp_sign_hadamard ? 1 : 0;
+    scores->op_params[GGML_INTERNAL_OP_PARAMS + 1] = 1; // Gaussian 1-bit gain calibration (pi/2)
     ggml_set_name(scores, "dspark_approx_base");
     return scores;
 }
@@ -4942,6 +4969,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_graph_context::build_dspark_joint_to
         j_args, 3, nullptr, 1, const_cast<char *>("ggml_internal_dspark_joint_shortlist"));
     shortlist_ids->op_params[GGML_INTERNAL_OP_PARAMS + 0] = (int32_t) V_limit;
     shortlist_ids->op_params[GGML_INTERNAL_OP_PARAMS + 1] = k_per_wave;
+    shortlist_ids->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 1; // Gaussian 2-bit Markov gain calibration (1.1632)
     ggml_set_name(shortlist_ids, "dspark_shortlist_ids");
 
     ggml_tensor * g1_args[3] = { lm_w, h_i, shortlist_ids };

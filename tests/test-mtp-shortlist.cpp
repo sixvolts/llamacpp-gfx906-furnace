@@ -116,7 +116,9 @@ static ggml_context_ptr make_noalloc_ctx(size_t n_tensors = 32) {
 static void cpu_quant_x_3bit(
         const float * x, int64_t K,
         std::vector<int8_t> & q_out,
-        float & q_unit_out) {
+        float & q_unit_out,
+        float clip_sigma = 3.0f,
+        float gain_mul = 1.0f) {
     q_out.assign((size_t) K, 0);
     float ma = 0.0f;
     for (int64_t c = 0; c < K; ++c) {
@@ -146,8 +148,8 @@ static void cpu_quant_x_3bit(
         return;
     }
     const float rms_s = std::sqrt(std::max((float)(ss / (double) K), 1e-30f));
-    const float inv   = 4.0f / (3.0f * rms_s);
-    q_unit_out = (3.0f * rms_s) / (8.0f * sd);
+    const float inv   = 4.0f / (clip_sigma * rms_s);
+    q_unit_out = (clip_sigma * gain_mul * rms_s) / (8.0f * sd);
     for (int64_t c = 0; c < K; ++c) {
         const float vn = std::isfinite(x[c]) ? (x[c] * sd) * inv : 0.0f;
         int k = (int) std::floor(vn + 4.0f);
@@ -195,14 +197,12 @@ static void cpu_hadamard_rotate_row(const float * src, float * dst, int64_t K) {
             ma = std::max(ma, std::fabs(src[c]));
         }
     }
-    float sd = 1.0f, inv_sd = 1.0f;
-    if (ma > 1e30f) {
-        sd = 1e-20f;
-        inv_sd = 1e20f;
-    } else if (ma > 0.0f && ma < 1e-20f) {
-        sd = 1e20f;
-        inv_sd = 1e-20f;
+    if (!(ma > 0.0f)) {
+        std::fill(dst, dst + K, 0.0f);
+        return;
     }
+    const float sd     = (ma > 1e16f) ? std::ldexp(1.0f, -80) : ((ma < 1e-16f) ? std::ldexp(1.0f,  80) : 1.0f);
+    const float inv_sd = (ma > 1e16f) ? std::ldexp(1.0f,  80) : ((ma < 1e-16f) ? std::ldexp(1.0f, -80) : 1.0f);
     for (int64_t c = 0; c < K; ++c) {
         dst[c] = std::isfinite(src[c]) ? ((src[c] * sd) * cpu_hadamard_sign((int) c, TEST_HAD_SEED1)) : 0.0f;
     }
@@ -365,7 +365,7 @@ static test_result test_sign_build(
 static test_result test_sign_shortlist(
         ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err,
         int64_t K, int64_t V, int64_t V_limit, int64_t N, int32_t k_per_wave, int32_t max_active_words,
-        bool use_hadamard = false) {
+        bool use_hadamard = false, int32_t act_bits = 0) {
     const int64_t n_waves = (V + ROWS_PER_WAVE - 1) / ROWS_PER_WAVE;
     const int64_t V_pad   = n_waves * ROWS_PER_WAVE;
     const int64_t n_words = K / 32;
@@ -457,6 +457,7 @@ static test_result test_sign_shortlist(
     ids->op_params[GGML_INTERNAL_OP_PARAMS + 1] = k_per_wave;
     ids->op_params[GGML_INTERNAL_OP_PARAMS + 2] = max_active_words;
     ids->op_params[GGML_INTERNAL_OP_PARAMS + 3] = use_hadamard ? 1 : 0;
+    ids->op_params[GGML_INTERNAL_OP_PARAMS + 4] = act_bits;
 
     if (!ggml_backend_dev_supports_op(dev, tbl) || !ggml_backend_dev_supports_op(dev, ids)) {
         return TEST_NOT_SUPPORTED;
@@ -517,6 +518,74 @@ static test_result test_sign_shortlist(
         }
         if (!found_planted) {
             err = "planted winner " + std::to_string(planted[(size_t) r]) + " missed for row=" + std::to_string(r);
+            return TEST_FAIL;
+        }
+    }
+
+    // Exact CPU reference parity for pre-quantized Hadamard full-K shortlist (verifies 1b/2b/3b clips, K_bias, bitplane shifts)
+    if (use_hadamard && !use_cap && N <= 9) {
+        const int32_t eff_ab = (act_bits == 0) ? 3 : act_bits;
+        std::vector<float> w_rot((size_t) V_limit * K);
+        std::vector<float> w_scale((size_t) V_limit);
+        for (int64_t v = 0; v < V_limit; ++v) {
+            float * wr = w_rot.data() + (size_t) v * K;
+            cpu_hadamard_rotate_row(w_deq.data() + (size_t) v * K, wr, K);
+            double as = 0.0;
+            for (int64_t c = 0; c < K; ++c) as += std::fabs((double) wr[c]);
+            w_scale[(size_t) v] = (float)(as / (double) K);
+        }
+        int ref_mismatches = 0;
+        for (int64_t r = 0; r < N; ++r) {
+            std::vector<float> xr((size_t) K);
+            cpu_hadamard_rotate_row(x_f32.data() + (size_t) r * K, xr.data(), K);
+            std::vector<int8_t> qx((size_t) K);
+            if (eff_ab == 1) {
+                for (int64_t c = 0; c < K; ++c) qx[(size_t) c] = (xr[(size_t) c] >= 0.0f) ? 1 : -1;
+            } else {
+                double ss = 0.0;
+                for (int64_t c = 0; c < K; ++c) ss += (double) xr[(size_t) c] * (double) xr[(size_t) c];
+                const float rms = std::sqrt(std::max((float)(ss / (double) K), 1e-37f));
+                const float half_lvl = (eff_ab == 3) ? 4.0f : 2.0f;
+                const float clip_sig = (eff_ab == 3) ? 2.40f : 1.96f;
+                const int   max_bin  = (1 << eff_ab) - 1;
+                const float inv_c    = half_lvl / (clip_sig * rms);
+                for (int64_t c = 0; c < K; ++c) {
+                    int k = (int) std::floor(xr[(size_t) c] * inv_c + half_lvl);
+                    k = std::max(0, std::min(max_bin, k));
+                    qx[(size_t) c] = (int8_t)(2 * k - max_bin);
+                }
+            }
+            for (int64_t wv = 0; wv < n_waves; ++wv) {
+                std::vector<std::pair<float, int32_t>> cand;
+                cand.reserve(ROWS_PER_WAVE);
+                for (int64_t loc = 0; loc < ROWS_PER_WAVE; ++loc) {
+                    const int64_t row = loc * n_waves + wv;
+                    if (row >= V_limit) continue;
+                    const float * wr = w_rot.data() + (size_t) row * K;
+                    int idot = 0;
+                    for (int64_t c = 0; c < K; ++c) idot += (wr[c] >= 0.0f ? 1 : -1) * (int) qx[(size_t) c];
+                    cand.push_back({ w_scale[(size_t) row] * (float) idot, (int32_t) row });
+                }
+                std::sort(cand.begin(), cand.end(), [](const auto & a, const auto & b) {
+                    if (a.first != b.first) return a.first > b.first;
+                    return a.second < b.second;
+                });
+                const float cutoff = cand[(size_t)(k_per_wave - 1)].first;
+                const float tol    = 1e-2f * std::max(1.0f, std::fabs(cand[0].first));
+                for (int32_t p = 0; p < k_per_wave; ++p) {
+                    const int32_t gid = out_ids[(size_t) r * M + wv * k_per_wave + p];
+                    float gscore = -INFINITY;
+                    for (const auto & kv : cand) {
+                        if (kv.second == gid) { gscore = kv.first; break; }
+                    }
+                    if (gscore < cutoff - tol) {
+                        ref_mismatches++;
+                    }
+                }
+            }
+        }
+        if (ref_mismatches > 0) {
+            err = "preq CPU reference mismatches=" + std::to_string(ref_mismatches) + " (act_bits=" + std::to_string(eff_ab) + ")";
             return TEST_FAIL;
         }
     }
@@ -943,7 +1012,7 @@ static test_result test_dspark_markov_build(
 static test_result test_dspark_joint_pipeline(
         ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err,
         int64_t K, int64_t R, int64_t V_out, int64_t V_m2, int64_t N, int32_t k_pw = 2,
-        bool use_hadamard = false) {
+        bool use_hadamard = false, bool calibrate_gain = false) {
     const int64_t n_waves = (V_out + ROWS_PER_WAVE - 1) / ROWS_PER_WAVE;
     const int64_t V_pad   = n_waves * ROWS_PER_WAVE;
     const int64_t n_words = K / 32;
@@ -1044,6 +1113,7 @@ static test_result test_dspark_joint_pipeline(
         ctx_g.get(), GGML_TYPE_F16, V_pad, N, 1, 1,
         sc_args, 2, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_scores"));
     approx_base->op_params[GGML_INTERNAL_OP_PARAMS + 0] = use_hadamard ? 1 : 0;
+    approx_base->op_params[GGML_INTERNAL_OP_PARAMS + 1] = calibrate_gain ? 1 : 0;
 
     ggml_tensor * j_args[3] = { markov_tbl, t_m, approx_base };
     ggml_tensor * sl_ids = ggml_custom_4d(
@@ -1051,6 +1121,7 @@ static test_result test_dspark_joint_pipeline(
         j_args, 3, nullptr, 1, const_cast<char *>("ggml_internal_dspark_joint_shortlist"));
     sl_ids->op_params[GGML_INTERNAL_OP_PARAMS + 0] = (int32_t) V_m2;
     sl_ids->op_params[GGML_INTERNAL_OP_PARAMS + 1] = k_pw;
+    sl_ids->op_params[GGML_INTERNAL_OP_PARAMS + 2] = calibrate_gain ? 1 : 0;
 
     ggml_tensor * g1_args[3] = { t_wout, t_x, sl_ids };
     ggml_tensor * base_s = ggml_custom_4d(
@@ -1123,7 +1194,7 @@ static test_result test_dspark_joint_pipeline(
         }
         std::vector<int8_t> qx;
         float qu = 0.0f;
-        cpu_quant_x_3bit(xr, K, qx, qu);
+        cpu_quant_x_3bit(xr, K, qx, qu, use_hadamard ? 2.40f : 3.0f, calibrate_gain ? 1.5707963f : 1.0f);
         float max_ab_err = 0.0f;
         for (int64_t slot = 0; slot < V_pad; ++slot) {
             const int64_t wave  = slot >> 8;
@@ -1157,23 +1228,78 @@ static test_result test_dspark_joint_pipeline(
         }
     }
 
-    // 2. Verify all shortlist IDs < V_m2 and distinct per wave when k_pw == 2
+    // 2. Verify all shortlist IDs < V_m2, distinct per wave, and match CPU joint formula (verifies Markov gain_mul)
     std::vector<int32_t> sl_h((size_t) M * N);
     ggml_backend_tensor_get(sl_ids, sl_h.data(), 0, sl_h.size() * sizeof(int32_t));
-    for (int64_t r = 0; r < N; ++r) {
-        for (int64_t wv = 0; wv < n_waves; ++wv) {
-            const int32_t id0 = sl_h[(size_t) r * M + wv * k_pw + 0];
-            if (id0 < 0 || id0 >= V_m2) {
-                err = "joint shortlist OOB id0=" + std::to_string(id0) + " V_m2=" + std::to_string(V_m2);
-                return TEST_FAIL;
+    {
+        // Precompute CPU 2-bit Markov representation matching dspark_markov_build_kernel
+        std::vector<float> m_scale((size_t) V_m2);
+        std::vector<std::vector<int8_t>> m_q((size_t) V_m2, std::vector<int8_t>((size_t) R));
+        for (int64_t v = 0; v < V_m2; ++v) {
+            const float * wm = w_m2_deq.data() + (size_t) v * R;
+            float as = 0.0f;
+            for (int64_t c = 0; c < R; ++c) as += std::fabs(wm[c]);
+            const float th = 1.23f * (as / (float) R);
+            int hi_cnt = 0;
+            for (int64_t c = 0; c < R; ++c) {
+                const int s = (wm[c] >= 0.0f) ? 1 : -1;
+                const bool hi = (std::fabs(wm[c]) > th);
+                if (hi) hi_cnt++;
+                m_q[(size_t) v][(size_t) c] = (int8_t)(hi ? (3 * s) : s);
             }
-            if (k_pw == 2) {
-                const int32_t id1 = sl_h[(size_t) r * M + wv * k_pw + 1];
-                if (id1 < 0 || id1 >= V_m2 || id1 == id0) {
-                    err = "joint shortlist invalid/dup id1=" + std::to_string(id1);
+            m_scale[(size_t) v] = as / (float)(R + 2 * hi_cnt);
+        }
+        int joint_mismatches = 0;
+        for (int64_t r = 0; r < N; ++r) {
+            std::vector<int8_t> qm;
+            float qm_unit = 0.0f;
+            cpu_quant_x_3bit(m_f32.data() + (size_t) r * R, R, qm, qm_unit, 3.0f, calibrate_gain ? 1.1632f : 1.0f);
+            for (int64_t wv = 0; wv < n_waves; ++wv) {
+                const int32_t id0 = sl_h[(size_t) r * M + wv * k_pw + 0];
+                if (id0 < 0 || id0 >= V_m2) {
+                    err = "joint shortlist OOB id0=" + std::to_string(id0) + " V_m2=" + std::to_string(V_m2);
                     return TEST_FAIL;
                 }
+                if (k_pw == 2) {
+                    const int32_t id1 = sl_h[(size_t) r * M + wv * k_pw + 1];
+                    if (id1 < 0 || id1 >= V_m2 || id1 == id0) {
+                        err = "joint shortlist invalid/dup id1=" + std::to_string(id1);
+                        return TEST_FAIL;
+                    }
+                }
+                std::vector<std::pair<float, int32_t>> cand;
+                cand.reserve(ROWS_PER_WAVE);
+                for (int64_t loc = 0; loc < ROWS_PER_WAVE; ++loc) {
+                    const int64_t row = loc * n_waves + wv;
+                    if (row >= V_m2) continue;
+                    const int64_t slot = wv * ROWS_PER_WAVE + loc;
+                    const float bf = ggml_fp16_to_fp32(ab_h[(size_t) r * V_pad + slot]);
+                    int idot = 0;
+                    for (int64_t c = 0; c < R; ++c) idot += (int) m_q[(size_t) row][(size_t) c] * (int) qm[(size_t) c];
+                    const float sc = bf + b_m2_f32[(size_t) row] + m_scale[(size_t) row] * qm_unit * (float) idot;
+                    cand.push_back({ sc, (int32_t) row });
+                }
+                std::sort(cand.begin(), cand.end(), [](const auto & a, const auto & b) {
+                    if (a.first != b.first) return a.first > b.first;
+                    return a.second < b.second;
+                });
+                const float cutoff = cand[(size_t)(k_pw - 1)].first;
+                const float tol    = 2e-2f * std::max(1.0f, std::fabs(cand[0].first));
+                for (int32_t p = 0; p < k_pw; ++p) {
+                    const int32_t gid = sl_h[(size_t) r * M + wv * k_pw + p];
+                    float gscore = -INFINITY;
+                    for (const auto & kv : cand) {
+                        if (kv.second == gid) { gscore = kv.first; break; }
+                    }
+                    if (gscore < cutoff - tol) {
+                        joint_mismatches++;
+                    }
+                }
             }
+        }
+        if (joint_mismatches > 0) {
+            err = "joint shortlist CPU reference mismatches=" + std::to_string(joint_mismatches);
+            return TEST_FAIL;
         }
     }
 
@@ -1317,7 +1443,7 @@ static test_result test_negative_supports(
         op_bad_had->op_params[GGML_INTERNAL_OP_PARAMS + 0] = 2;
         if (!expect_false("sign_build bad use_hadamard=2", op_bad_had)) return TEST_FAIL;
     }
-    // 2. mtp_sign_shortlist: V_limit > V_pad, invalid k_per_wave=3, bad use_hadamard
+    // 2. mtp_sign_shortlist: V_limit > V_pad, invalid k_per_wave=3, bad use_hadamard, bad act_bits / max_active_words
     {
         ggml_tensor * tbl = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 512, 9);
         ggml_tensor * x   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 256, 1);
@@ -1337,6 +1463,41 @@ static test_result test_negative_supports(
         op3->op_params[GGML_INTERNAL_OP_PARAMS + 1] = 2;
         op3->op_params[GGML_INTERNAL_OP_PARAMS + 3] = -1;
         if (!expect_false("sign_shortlist bad use_hadamard=-1", op3)) return TEST_FAIL;
+
+        ggml_tensor * op4 = ggml_custom_4d(ctx.get(), GGML_TYPE_I32, 4, 1, 1, 1, a, 2, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_shortlist"));
+        op4->op_params[GGML_INTERNAL_OP_PARAMS + 0] = 512;
+        op4->op_params[GGML_INTERNAL_OP_PARAMS + 1] = 2;
+        op4->op_params[GGML_INTERNAL_OP_PARAMS + 2] = -1;
+        if (!expect_false("sign_shortlist negative max_active_words", op4)) return TEST_FAIL;
+
+        ggml_tensor * op5 = ggml_custom_4d(ctx.get(), GGML_TYPE_I32, 4, 1, 1, 1, a, 2, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_shortlist"));
+        op5->op_params[GGML_INTERNAL_OP_PARAMS + 0] = 512;
+        op5->op_params[GGML_INTERNAL_OP_PARAMS + 1] = 2;
+        op5->op_params[GGML_INTERNAL_OP_PARAMS + 3] = 1;
+        op5->op_params[GGML_INTERNAL_OP_PARAMS + 4] = 4;
+        if (!expect_false("sign_shortlist bad act_bits=4", op5)) return TEST_FAIL;
+
+        ggml_tensor * op5b = ggml_custom_4d(ctx.get(), GGML_TYPE_I32, 4, 1, 1, 1, a, 2, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_shortlist"));
+        op5b->op_params[GGML_INTERNAL_OP_PARAMS + 0] = 512;
+        op5b->op_params[GGML_INTERNAL_OP_PARAMS + 1] = 2;
+        op5b->op_params[GGML_INTERNAL_OP_PARAMS + 3] = 1;
+        op5b->op_params[GGML_INTERNAL_OP_PARAMS + 4] = -1;
+        if (!expect_false("sign_shortlist bad act_bits=-1", op5b)) return TEST_FAIL;
+
+        ggml_tensor * op6 = ggml_custom_4d(ctx.get(), GGML_TYPE_I32, 4, 1, 1, 1, a, 2, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_shortlist"));
+        op6->op_params[GGML_INTERNAL_OP_PARAMS + 0] = 512;
+        op6->op_params[GGML_INTERNAL_OP_PARAMS + 1] = 2;
+        op6->op_params[GGML_INTERNAL_OP_PARAMS + 3] = 0;
+        op6->op_params[GGML_INTERNAL_OP_PARAMS + 4] = 2;
+        if (!expect_false("sign_shortlist act_bits=2 without hadamard", op6)) return TEST_FAIL;
+
+        ggml_tensor * op7 = ggml_custom_4d(ctx.get(), GGML_TYPE_I32, 4, 1, 1, 1, a, 2, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_shortlist"));
+        op7->op_params[GGML_INTERNAL_OP_PARAMS + 0] = 512;
+        op7->op_params[GGML_INTERNAL_OP_PARAMS + 1] = 2;
+        op7->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 4;
+        op7->op_params[GGML_INTERNAL_OP_PARAMS + 3] = 1;
+        op7->op_params[GGML_INTERNAL_OP_PARAMS + 4] = 1;
+        if (!expect_false("sign_shortlist act_bits=1 with partial-K cap", op7)) return TEST_FAIL;
     }
     // 3. mtp_gather_gemv: unaligned x view_offs
     {
@@ -1399,8 +1560,14 @@ static test_result test_negative_supports(
         ggml_tensor * op_bh = ggml_custom_4d(ctx.get(), GGML_TYPE_F16, 512, 1, 1, 1, a, 2, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_scores"));
         op_bh->op_params[GGML_INTERNAL_OP_PARAMS + 0] = 2;
         if (!expect_false("sign_scores bad use_hadamard=2", op_bh)) return TEST_FAIL;
+        ggml_tensor * op_bg = ggml_custom_4d(ctx.get(), GGML_TYPE_F16, 512, 1, 1, 1, a, 2, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_scores"));
+        op_bg->op_params[GGML_INTERNAL_OP_PARAMS + 1] = 2;
+        if (!expect_false("sign_scores bad calibrate_gain=2", op_bg)) return TEST_FAIL;
+        ggml_tensor * op_bg2 = ggml_custom_4d(ctx.get(), GGML_TYPE_F16, 512, 1, 1, 1, a, 2, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_scores"));
+        op_bg2->op_params[GGML_INTERNAL_OP_PARAMS + 1] = -1;
+        if (!expect_false("sign_scores bad calibrate_gain=-1", op_bg2)) return TEST_FAIL;
     }
-    // 8. dspark_joint_shortlist: V_limit > V_pad, wrong base type (F32), bad k_per_wave=3
+    // 8. dspark_joint_shortlist: V_limit > V_pad, wrong base type (F32), bad k_per_wave=3, bad calibrate_gain=2
     {
         ggml_tensor * mtbl = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 512, 19);
         ggml_tensor * m    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 256, 1);
@@ -1423,6 +1590,18 @@ static test_result test_negative_supports(
         op3->op_params[GGML_INTERNAL_OP_PARAMS + 0] = 512;
         op3->op_params[GGML_INTERNAL_OP_PARAMS + 1] = 2;
         if (!expect_false("joint_shortlist F32 base", op3)) return TEST_FAIL;
+
+        ggml_tensor * op4 = ggml_custom_4d(ctx.get(), GGML_TYPE_I32, 4, 1, 1, 1, a1, 3, nullptr, 1, const_cast<char *>("ggml_internal_dspark_joint_shortlist"));
+        op4->op_params[GGML_INTERNAL_OP_PARAMS + 0] = 512;
+        op4->op_params[GGML_INTERNAL_OP_PARAMS + 1] = 2;
+        op4->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2;
+        if (!expect_false("joint_shortlist bad calibrate_gain=2", op4)) return TEST_FAIL;
+
+        ggml_tensor * op5 = ggml_custom_4d(ctx.get(), GGML_TYPE_I32, 4, 1, 1, 1, a1, 3, nullptr, 1, const_cast<char *>("ggml_internal_dspark_joint_shortlist"));
+        op5->op_params[GGML_INTERNAL_OP_PARAMS + 0] = 512;
+        op5->op_params[GGML_INTERNAL_OP_PARAMS + 1] = 2;
+        op5->op_params[GGML_INTERNAL_OP_PARAMS + 2] = -1;
+        if (!expect_false("joint_shortlist bad calibrate_gain=-1", op5)) return TEST_FAIL;
     }
 
     return TEST_OK;
@@ -1580,6 +1759,59 @@ int main(void) {
                 return test_sign_shortlist(b, d, e, 8192, 1024, 1000, 4, 2, 0, true);
             }
         });
+        for (int32_t ab : { 1, 2, 3 }) {
+            for (int64_t N : { 1, 2, 3, 5, 6, 7, 8, 9 }) {
+                tests.push_back({
+                    "sign_shortlist Hadamard preq act_bits=" + std::to_string(ab) + " K=512 V=2100 k=2 N=" + std::to_string(N),
+                    [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                        return test_sign_shortlist(b, d, e, 512, 2100, 2000, N, 2, 0, true, ab);
+                    }
+                });
+            }
+            tests.push_back({
+                "sign_shortlist Hadamard preq act_bits=" + std::to_string(ab) + " sub-warp K=96 V=600 k=2 N=4",
+                [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                    return test_sign_shortlist(b, d, e, 96, 600, 580, 4, 2, 0, true, ab);
+                }
+            });
+            tests.push_back({
+                "sign_shortlist Hadamard preq act_bits=" + std::to_string(ab) + " 2-round K=2304 V=2100 k=1 N=6",
+                [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                    return test_sign_shortlist(b, d, e, 2304, 2100, 2000, 6, 1, 0, true, ab);
+                }
+            });
+        }
+        // Multi-tile rot_tile=64 boundary test (N=70 -> 64 + 6)
+        tests.push_back({
+            "sign_shortlist Hadamard preq act_bits=2 multi-tile K=512 V=2100 k=2 N=70",
+            [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                return test_sign_shortlist(b, d, e, 512, 2100, 2000, 70, 2, 0, true, 2);
+            }
+        });
+        tests.push_back({
+            "sign_shortlist Hadamard preq act_bits=1 max-LDS K=8192 V=1024 k=2 N=8",
+            [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                return test_sign_shortlist(b, d, e, 8192, 1024, 1000, 8, 2, 0, true, 1);
+            }
+        });
+        tests.push_back({
+            "sign_shortlist Hadamard preq act_bits=3 max-LDS K=8192 V=1024 k=2 N=6",
+            [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                return test_sign_shortlist(b, d, e, 8192, 1024, 1000, 6, 2, 0, true, 3);
+            }
+        });
+        tests.push_back({
+            "sign_shortlist Hadamard preq act_bits=3 max-LDS 24KiB K=8192 V=1024 k=2 N=8",
+            [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                return test_sign_shortlist(b, d, e, 8192, 1024, 1000, 8, 2, 0, true, 3);
+            }
+        });
+        tests.push_back({
+            "sign_shortlist Hadamard partial-K cap K=2048 max_words=48 V=2048 N=4",
+            [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                return test_sign_shortlist(b, d, e, 2048, 2048, 2048, 4, 2, 48, true, 3);
+            }
+        });
 
         // Op 3: mtp_gather_gemv (canonical + repacked + fused bias on all 5 weight types)
         for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
@@ -1668,6 +1900,24 @@ int main(void) {
             "dspark_joint_pipeline Hadamard 2-round K=2304 (fixed 72w) R=256 V_out=2100 V_m2=2000 k=2 N=4",
             [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
                 return test_dspark_joint_pipeline(b, d, e, 2304, 256, 2100, 2000, 4, 2, true);
+            }
+        });
+        tests.push_back({
+            "dspark_joint_pipeline unrotated calibrated K=512 R=256 V_out=2100 V_m2=2000 k=2 N=4",
+            [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                return test_dspark_joint_pipeline(b, d, e, 512, 256, 2100, 2000, 4, 2, false, true);
+            }
+        });
+        tests.push_back({
+            "dspark_joint_pipeline Hadamard calibrated pow2 K=512 R=256 V_out=2100 V_m2=2000 k=2 N=4",
+            [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                return test_dspark_joint_pipeline(b, d, e, 512, 256, 2100, 2000, 4, 2, true, true);
+            }
+        });
+        tests.push_back({
+            "dspark_joint_pipeline Hadamard calibrated 2-round K=2304 R=256 V_out=2100 V_m2=2000 k=2 N=4",
+            [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) {
+                return test_dspark_joint_pipeline(b, d, e, 2304, 256, 2100, 2000, 4, 2, true, true);
             }
         });
 
